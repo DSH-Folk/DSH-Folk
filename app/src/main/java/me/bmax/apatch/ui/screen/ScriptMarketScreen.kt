@@ -1,5 +1,6 @@
 package me.bmax.apatch.ui.screen
 
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -68,6 +69,7 @@ import me.bmax.apatch.ui.component.rememberUserscriptPendingInstall
 import me.bmax.apatch.util.ui.HomeBottomSpacer
 import me.bmax.apatch.util.ui.showToast
 import me.bmax.apatch.res.R as CoreR
+import me.bmax.apatch.dsh.userscripts.ScriptSource
 import me.bmax.apatch.dsh.userscripts.Userscripts
 import me.bmax.apatch.dsh.userscripts.ScriptMarket
 
@@ -125,26 +127,6 @@ fun ScriptMarketScreen(navigator: DestinationsNavigator, initialQuery: String = 
     var source by remember { mutableStateOf(ScriptMarket.currentSource(context)) }
     var sourceMenu by remember { mutableStateOf(false) }
 
-    /**
-     * 切换来源。
-     *
-     * 必须**清空已有结果**再重搜：两个站的 id 空间不同，混在一起会让"已安装"标记错位，
-     * 而且用户看到的是"换了源但列表没变"，会以为切换没生效。
-     */
-    fun switchSource(next: ScriptMarket.ScriptSource) {
-        if (next.id == source.id) return
-        ScriptMarket.setSource(context, next.id)
-        source = next
-        hits = emptyList()
-        page = 1
-        full = false
-        searched = false
-        fail = null
-        popular = false
-        // 有查询词就立刻按新源重搜；没有就停在空态等用户输入
-        // （热门是 GreasyFork 特有的排序，换到 ScriptCat 后不该自动触发）。
-        if (marketQuery.isNotBlank()) runSearch(1, reset = true)
-    }
 
     // 一次只发一个请求：手机上的网络本来就慢，并发只会让两边都超时。
     fun runSearch(next: Int, reset: Boolean) {
@@ -176,6 +158,27 @@ fun ScriptMarketScreen(navigator: DestinationsNavigator, initialQuery: String = 
             }
             busy = false
         }
+    }
+
+    /**
+     * 切换来源。
+     *
+     * 必须**清空已有结果**再重搜：两个站的 id 空间不同，混在一起会让"已安装"标记错位，
+     * 而且用户看到的是"换了源但列表没变"，会以为切换没生效。
+     */
+    fun switchSource(next: ScriptSource) {
+        if (next.id == source.id) return
+        ScriptMarket.setSource(context, next.id)
+        source = next
+        hits = emptyList()
+        page = 1
+        full = false
+        searched = false
+        fail = null
+        popular = false
+        // 有查询词就立刻按新源重搜；没有就停在空态等用户输入
+        // （热门是 GreasyFork 特有的排序，换到 ScriptCat 后不该自动触发）。
+        if (marketQuery.isNotBlank()) runSearch(1, reset = true)
     }
 
     /**
