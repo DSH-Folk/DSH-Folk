@@ -203,6 +203,15 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
     var extLinkError by remember { mutableStateOf("") }
     // 市场装完要让扩展列表重读。列表的事实来源在 ExtensionsPane 内部（磁盘 + prefs，没有可观察流），
     // 所以用一个自增信号从外面捅它一下，而不是把整份列表状态提到页面级。
+    // 扩展状态变更后的重启确认。null = 不弹；存扩展名用于文案。
+    //
+    // 放在这一层（DshPluginScreen）而不是 ExtensionsPane 里：安装入口分散在
+    // 文件安装、链接安装、市场安装三处，它们都在本函数作用域内 ——
+    // 声明在 ExtensionsPane 里的话，那三处引用不到（编译期 Unresolved reference）。
+    var restartPrompt by remember { mutableStateOf<String?>(null) }
+
+    // 右上角电源按钮的二次确认。
+    var confirmRestartApp by remember { mutableStateOf(false) }
     var extensionRefresh by remember { mutableStateOf(0) }
     // 「隐藏内置」与脚本页那一页共用同一个 pref（两处看的是同一件事）。
     var hideBuiltins by remember { mutableStateOf(DshEnv.userscriptsHideBuiltins(context)) }
@@ -439,6 +448,60 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                 )
             }
         }
+    }
+
+    // 右上角电源按钮的确认框。
+    //
+    // 与 restartPrompt 分开两个弹窗：那个是"刚做完某个操作，提示你重启"，
+    // 这个是"我要主动重启" —— 前者有具体对象（某个扩展），后者没有。
+    // 合成一个会让文案在两种场景下都不对劲。
+    if (confirmRestartApp) {
+        AlertDialog(
+            onDismissRequest = { confirmRestartApp = false },
+            title = { Text(stringResource(CoreR.string.dsh_ext_restart_title)) },
+            text = { Text(stringResource(CoreR.string.dsh_ext_restart_confirm_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRestartApp = false
+                    AppRestart.restart(context)
+                }) {
+                    Text(stringResource(CoreR.string.dsh_ext_restart_now))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRestartApp = false }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            },
+        )
+    }
+
+    // 扩展状态变更后的重启确认。
+    //
+    // 为什么必须问一句而不是静默重启：用户可能刚装完扩展还想看看它的配置页，
+    // 也可能一次装了好几个。自动重启会把他的操作打断，而且"App 突然自己关了"
+    // 是很吓人的体验。给一个明确的「稍后」出口，让他自己决定什么时候重启。
+    restartPrompt?.let { name ->
+        AlertDialog(
+            onDismissRequest = { restartPrompt = null },
+            title = { Text(stringResource(CoreR.string.dsh_ext_restart_title)) },
+            text = { Text(stringResource(CoreR.string.dsh_ext_restart_body, name)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    restartPrompt = null
+                    // AppRestart 用 exitProcess(0)：正常退出码，不经过 uncaughtException，
+                    // 所以不会被崩溃熔断误判成"扩展连续崩溃"。
+                    AppRestart.restart(context)
+                }) {
+                    Text(stringResource(CoreR.string.dsh_ext_restart_now))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { restartPrompt = null }) {
+                    Text(stringResource(CoreR.string.dsh_ext_restart_later))
+                }
+            },
+        )
     }
 
     Scaffold(
@@ -727,6 +790,7 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                         navigator = navigator,
                         filter = extensionFilter,
                         externalRefresh = extensionRefresh,
+                        onRequestRestart = { name -> restartPrompt = name },
                     )
                     else -> DshPluginList(
                         // 外层 Column 已经吃掉 scaffold 的 inset，这里不能再吃一遍
@@ -933,9 +997,6 @@ private fun DshPluginList(
         viewModel.plugins.firstOrNull { (it.pkg.ifEmpty { it.id }) == id }
     }
 
-    // 右上角电源按钮的二次确认（重启会打断当前操作，必须问一句）。
-    var confirmRestartApp by remember { mutableStateOf(false) }
-
     // 「移除」的二次确认态：存的是列表键，同一时刻最多一项是红的。
     // 第一下只变红，第二下才真的卸载；点别处、8 秒不动、列表刷新都会复位。
     var pendingUninstall by remember { mutableStateOf<String?>(null) }
@@ -1087,6 +1148,15 @@ private fun ExtensionsPane(
     filter: String = "",
     /** 外部要求重读列表的信号（市场装完一个扩展之后会 +1）。 */
     externalRefresh: Int = 0,
+    /**
+     * 请求弹出「需要重启」确认（传扩展名）。
+     *
+     * 用回调而不是把 restartPrompt 的 state 传进来：卸载/启用发生在本函数内部，
+     * 而弹窗渲染在外层（DshPluginScreen）。传 state 的话两边都能改，
+     * "谁负责关掉弹窗"就说不清了。回调让所有权明确：本层只上报"发生了"，
+     * 外层决定要不要弹、什么时候关。
+     */
+    onRequestRestart: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1149,9 +1219,6 @@ private fun ExtensionsPane(
     // 范式与下方插件列表的 pendingUninstall 完全一致（第一下只变红、第二下才执行，
     // 点别处 / 8 秒 / 滚动 / 列表重读都会复位）。同一页里两种「移除」手感不同是最糟的。
     var pendingUninstall by remember { mutableStateOf<String?>(null) }
-    // 刚做完需要重启才生效的操作时，记下扩展名用于弹窗（null = 不弹）。
-    // 存名字而不是布尔：弹窗里要写「XX 已移除，是否立即重启」，用户才知道是哪件事触发的。
-    var restartPrompt by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
     LaunchedEffect(pendingUninstall) {
         if (pendingUninstall != null) {
@@ -1282,7 +1349,7 @@ private fun ExtensionsPane(
                                 ExtensionEngine.unload(appCtx, record.id)
                                 ExtensionRegistry.remove(appCtx, record.id)
                                 ExtensionEngine.markSessionMutated(record.id)
-                                restartPrompt = record.name
+                                onRequestRestart(record.name)
                                 refreshTick++
                             } else {
                                 // 第一下：只进入确认态，什么都不删
@@ -1319,59 +1386,7 @@ private fun ExtensionsPane(
     }
 
     // 信任确认：把「它会以完整权限运行」这件事说清楚，并列出扩展自己声明的能力。
-    // 右上角电源按钮的确认框。
-    //
-    // 与 restartPrompt 分开两个弹窗：那个是"刚做完某个操作，提示你重启"，
-    // 这个是"我要主动重启" —— 前者有具体对象（某个扩展），后者没有。
-    // 合成一个会让文案在两种场景下都不对劲。
-    if (confirmRestartApp) {
-        AlertDialog(
-            onDismissRequest = { confirmRestartApp = false },
-            title = { Text(stringResource(CoreR.string.dsh_ext_restart_title)) },
-            text = { Text(stringResource(CoreR.string.dsh_ext_restart_confirm_body)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmRestartApp = false
-                    AppRestart.restart(context)
-                }) {
-                    Text(stringResource(CoreR.string.dsh_ext_restart_now))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmRestartApp = false }) {
-                    Text(stringResource(android.R.string.cancel))
-                }
-            },
-        )
-    }
 
-    // 扩展状态变更后的重启确认。
-    //
-    // 为什么必须问一句而不是静默重启：用户可能刚装完扩展还想看看它的配置页，
-    // 也可能一次装了好几个。自动重启会把他的操作打断，而且"App 突然自己关了"
-    // 是很吓人的体验。给一个明确的「稍后」出口，让他自己决定什么时候重启。
-    restartPrompt?.let { name ->
-        AlertDialog(
-            onDismissRequest = { restartPrompt = null },
-            title = { Text(stringResource(CoreR.string.dsh_ext_restart_title)) },
-            text = { Text(stringResource(CoreR.string.dsh_ext_restart_body, name)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    restartPrompt = null
-                    // AppRestart 用 exitProcess(0)：正常退出码，不经过 uncaughtException，
-                    // 所以不会被崩溃熔断误判成"扩展连续崩溃"。
-                    AppRestart.restart(context)
-                }) {
-                    Text(stringResource(CoreR.string.dsh_ext_restart_now))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { restartPrompt = null }) {
-                    Text(stringResource(CoreR.string.dsh_ext_restart_later))
-                }
-            },
-        )
-    }
 
     trustRecord?.let { rec ->
         AlertDialog(
@@ -1405,7 +1420,7 @@ private fun ExtensionsPane(
                     // 启用后要重启才真正加载（运行期不做热加载，理由见 onToggle）。
                     // 用弹窗而不是 Snackbar：Snackbar 几秒就消失，用户很可能正好没看到，
                     // 然后以为"启用了但没反应"。弹窗必须给一个明确的「现在重启 / 稍后」。
-                    restartPrompt = rec.manifest.name
+                    onRequestRestart(rec.manifest.name)
                 }) {
                     Text(stringResource(CoreR.string.dsh_ext_trust_accept))
                 }
