@@ -911,7 +911,7 @@ internal object DshRuntimeScripts {
 
         ```json
         {
-          "schemaVersion": 1,
+          "schemaVersion": 3,
           "id": "sample-minimal",
           "name": "minimal",
           "description": "smallest runnable flow: one shell command",
@@ -950,10 +950,20 @@ internal object DshRuntimeScripts {
           `autostartDsh` = 0|1 (default 1). With `requireDsh=1` the host starts DSH if needed and
           waits; then it takes the `true` edge. If DSH cannot come up it takes the `false` edge
           (draw one if you want a fallback flow) or fails the run.
-        - `execute` -- config: `action` = `shell` | `dsh` | `notify`.
+        - `execute` -- config: `action` = `shell` | `dsh` | `notify` | `native` | `compute`.
           - `shell`: `cmd` (<=8192 chars, run in the container)
           - `dsh`: same as shell, but DSH is started and waited for first
           - `notify`: `title` (optional), `text`
+          - `native`: `bridge` = an action id from the native catalog, plus `p_<param>` keys.
+            It goes through the host bridge, so capability checks and the Android permission
+            dialog apply. Use this (not shell) whenever you need a device capability -- a shell
+            command cannot reach the bridge.
+          - `compute`: `bridge` = a compute action id, plus its own param keys (**no** `p_`
+            prefix). Pure local math / text work: `num_add`, `num_sub`, `num_mul`, `num_div`,
+            `num_mod`, `num_abs`, `num_round`, `num_max`, `num_min`, `num_random`, `num_eq`,
+            `num_lt`, `num_gt`, `str_append`, `str_substring`, `str_replace`, `str_split`,
+            `str_regex`, `str_trim`, `str_len`, `str_upper`, `str_lower`, `str_equal`.
+            Output is one value named `result`. Needs no permission, so no dialog.
         - `condition` -- config: `source` = `exitCode` | `lastOutput` | `var:<name>` |
           `branch:<nodeId>` | `step:<nodeId>`, `op` = `contains` | `equals` | `matches` |
           `exists` | `empty`, `value` (not needed for exists/empty). Gives `true`/`false` edges.
@@ -966,10 +976,19 @@ internal object DshRuntimeScripts {
 
         ## Edges
 
-        `{ "from": "<id>", "to": "<id>", "when": "" | "true" | "false" }`.
+        `{ "from": "<id>", "to": "<id>", "when": "" | "true" | "false", "kind": "flow" | "data",
+        "fromPin": "", "toPin": "", "dataType": "string" }`.
+
+        `kind: "flow"` (the default) is **control flow**: it decides which node runs next.
         Only `condition` / `logic` (and a `trigger` with `requireDsh=1`) may use `when`, and such
         nodes must have **both** a `true` and a `false` edge. Everything else uses `"when": ""`.
-        The graph must be acyclic and every node must be reachable from the trigger.
+
+        `kind: "data"` passes **one value**: `fromPin` (an output pin of the source, usually
+        `step:<id>` or `var:<name>`) feeds `toPin` (a config key of the target node). A data edge
+        does **not** decide execution order -- you still need flow edges for things to run.
+        `dataType` is only a hint for canvas colouring and validation messages.
+
+        The graph must be acyclic.
 
         ## Variables
 
@@ -995,7 +1014,7 @@ internal object DshRuntimeScripts {
         // 三份各自演示一件最容易写错的事：最小可跑 / DSH 拉起与 false 分支 / 变量与取值。
         "minimal" to """
 {
-  "schemaVersion": 1,
+  "schemaVersion": 3,
   "id": "sample-minimal",
   "name": "minimal",
   "description": "smallest runnable flow: one shell command",
@@ -1039,7 +1058,7 @@ internal object DshRuntimeScripts {
 """,
         "dsh-ready" to """
 {
-  "schemaVersion": 1,
+  "schemaVersion": 3,
   "id": "sample-dsh-ready",
   "name": "dsh-ready",
   "description": "start DSH if needed, then run a dsh command; false branch notifies the user",
@@ -1105,7 +1124,7 @@ internal object DshRuntimeScripts {
 """,
         "variables" to """
 {
-  "schemaVersion": 1,
+  "schemaVersion": 3,
   "id": "sample-variables",
   "name": "variables",
   "description": "extract a value from one step and use it in the next",
@@ -1240,6 +1259,83 @@ internal object DshRuntimeScripts {
       "from": "check",
       "to": "bad",
       "when": "false"
+    }
+  ]
+}
+""",
+        // v3 新增的接线模型示范：compute 纯计算 + 数据边（把计算结果喂给下游参数）。
+        // 前三份样例都是 v1 时代就有的形状（只有 flow 边），光看它们学不到 v3 怎么接线。
+        "v3-wiring" to """
+{
+  "schemaVersion": 3,
+  "id": "sample-v3-wiring",
+  "name": "v3-wiring",
+  "description": "v3 wiring: compute a value locally, then feed it into the next step through a data edge",
+  "declaredCaps": [],
+  "declaresDangerous": false,
+  "nodes": [
+    {
+      "id": "trigger",
+      "type": "trigger",
+      "name": "trigger",
+      "posX": 16,
+      "posY": 16,
+      "timeoutMs": 60000,
+      "onError": "stop",
+      "config": {
+        "requireDsh": "0"
+      }
+    },
+    {
+      "id": "calc",
+      "type": "execute",
+      "name": "calc",
+      "posX": 16,
+      "posY": 70,
+      "timeoutMs": 60000,
+      "onError": "stop",
+      "config": {
+        "action": "compute",
+        "bridge": "num_add",
+        "a": "20",
+        "b": "22"
+      }
+    },
+    {
+      "id": "echo",
+      "type": "execute",
+      "name": "echo",
+      "posX": 16,
+      "posY": 124,
+      "timeoutMs": 60000,
+      "onError": "stop",
+      "config": {
+        "action": "shell",
+        "cmd": "echo answer is ${D}{answer}"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "trigger",
+      "to": "calc",
+      "when": "",
+      "kind": "flow"
+    },
+    {
+      "from": "calc",
+      "to": "echo",
+      "when": "",
+      "kind": "flow"
+    },
+    {
+      "from": "calc",
+      "to": "echo",
+      "when": "",
+      "kind": "data",
+      "fromPin": "step:calc",
+      "toPin": "cmd",
+      "dataType": "string"
     }
   ]
 }

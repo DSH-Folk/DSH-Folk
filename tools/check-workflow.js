@@ -298,8 +298,10 @@ console.log("\u2500 #9 容器侧插件：降级 + 说明文档 + 版本号独立
   ok(/DSL_DOC = '\/root\/\.dsh\/workflow-dsl\.md'/.test(s) && /FALLBACK_SECTION/.test(s),
     "提示词段读宿主写的 DSL 文档，读不到用兜底");
   ok(/'dsh-workflow', '\/usr\/local\/bin\/dsh-workflow'/.test(s), "工具走 CLI（与人手敲命令同一条实现）");
-  ok(/WORKFLOW_PLUGIN_REV = 1/.test(SRC.hostPrompt) && /KEY_WORKFLOW_PLUGIN_REV/.test(SRC.hostPrompt),
-    "工作流插件有独立版本号");
+  // v3 格式同步时抬到 2：.mjs 的 FORMAT 改了，不抬版本老设备不会重新落盘，
+  // 容器里那份就永远停在 v1 格式 —— 那正是"文档说 v1、校验器要 v3"的成因之一。
+  ok(/WORKFLOW_PLUGIN_REV = 2/.test(SRC.hostPrompt) && /KEY_WORKFLOW_PLUGIN_REV/.test(SRC.hostPrompt),
+    "工作流插件有独立版本号，且已随 v3 格式同步抬高（1 → 2）");
   // 这条原来钉的是「改工作流时别误抬宿主提示词的版本」。现在 .mjs 因为要读
   // facts.extensionPrompts 而**确实**改了，PLUGIN_REV 必须跟着抬（20 → 21），
   // 否则老设备不会重新落盘、扩展提示词永远不生效。断言改成「与 .mjs 内容哈希配套」，
@@ -455,13 +457,37 @@ ok(!/workflowDraftDir|saveDraft|loadDraft|clearDraft/.test(SRC.store + read("app
 console.log("\u2500 #14 样例定义：用户与 AI 的起点，必须真的合法");
 {
   const m = SRC.runtime.match(/val WORKFLOW_SAMPLES: Map<String, String> = mapOf\(([\s\S]*?)\n    \)/);
-  ok(m !== null, "有三份样例定义（最小可跑 / DSH 拉起与 false 分支 / 变量与取值）");
+  ok(m !== null, "有样例定义（最小可跑 / DSH 拉起与 false 分支 / 变量与取值 / v3 接线）");
   const raw = m ? m[1] : "";
   // Kotlin raw string 里的 ${D} 会被拼成美元；测试里还原成 JSON 见过的样子
   const names = [...raw.matchAll(/"([a-z0-9-]+)" to """/g)].map((x) => x[1]);
-  eq(names.sort().join(","), "dsh-ready,minimal,variables", "样例名固定");
+  // v3 接线样例是后加的：前三份都是 v1 时代的形状（只有 flow 边），
+  // 光看它们学不到 compute 动作与数据边怎么用。
+  eq(names.sort().join(","), "dsh-ready,minimal,v3-wiring,variables", "样例名固定");
   const bodies = [...raw.matchAll(/"""\n([\s\S]*?)\n"""/g)].map((x) => x[1].split("${D}").join("$"));
-  eq(bodies.length, 3, "三份样例正文都能取到");
+  eq(bodies.length, 4, "四份样例正文都能取到");
+  // 样例里的 schemaVersion 必须等于 WorkflowSchema.SCHEMA_VERSION。
+  // 真实事故（2026-11）：schema 抬到 3，而样例/文档/容器里的 FORMAT 全还写着 1 ——
+  // 用户照样例建流程必被校验器拒绝，而报错说"版本不对"，像用户填错了字段。
+  const schemaVer = (SRC.models.match(/const val SCHEMA_VERSION = (\d+)/) || [])[1];
+  ok(!!schemaVer, "能读到 WorkflowSchema.SCHEMA_VERSION");
+  for (const b of bodies) {
+    const v = (b.match(/"schemaVersion"\s*:\s*(\d+)/) || [])[1];
+    eq(v, schemaVer, "样例 schemaVersion 与 SCHEMA_VERSION 一致（读到 " + v + "，要求 " + schemaVer + "）");
+  }
+  // 文档里那个"完整示例"也要跟着走，否则用户照文档写还是错。
+  const docVer = (SRC.runtime.match(/"schemaVersion": (\d+),\n\s*"id": "sample-minimal"/) || [])[1];
+  eq(docVer, schemaVer, "DSL 文档里的示例 schemaVersion 与 SCHEMA_VERSION 一致");
+  // 容器里那份 dsh-folk-workflow.mjs 的 FORMAT 也要同步：它是 agent 最可能读到的
+  // 格式说明（工具描述随 schema 到达模型，比提示词段可靠）。漏改它就等于
+  // "文档改好了、但 AI 看到的那份还是旧的"。
+  const mjs = read("app/src/main/assets/dsh-folk-workflow.mjs");
+  const mjsVer = (mjs.match(/schemaVersion\\": (\d+)/) || [])[1];
+  eq(mjsVer, schemaVer, "dsh-folk-workflow.mjs 的 FORMAT schemaVersion 与 SCHEMA_VERSION 一致");
+  ok(mjs.includes("native") && mjs.includes("compute"),
+    "mjs 的 FORMAT 写了 native / compute（v3 新增的两类动作）");
+  ok(mjs.includes('kind') && mjs.includes("fromPin") && mjs.includes("toPin"),
+    "mjs 的 FORMAT 写了数据边（kind / fromPin / toPin）");
   // 复刻校验器的硬规则：样例是给人抄的，抄出一份不合法的样例比没有样例更糟
   const TYPES = ["trigger", "execute", "condition", "logic", "extract", "wait"];
   const NEED = { trigger: [], execute: ["action"], condition: ["source", "op"], logic: ["op", "sources"],
@@ -483,8 +509,14 @@ console.log("\u2500 #14 样例定义：用户与 AI 的起点，必须真的合�
       names[i] + " 节点 id 合法、超时在范围内");
     ok(def.nodes.every((n) => NEED[n.type].every((k) => n.config && String(n.config[k] || "").length > 0)),
       names[i] + " 每个节点的必填 config 都在");
-    ok(def.nodes.filter((n) => n.type === "execute").every((n) => ["shell", "dsh", "notify"].includes(n.config.action)),
-      names[i] + " execute 的 action 都是 shell/dsh/notify");
+    // v3 加了 native（走宿主桥，要能力门禁）与 compute（纯本地算，无需权限），
+    // 白名单必须跟着走 —— 漏了它们，任何用了新动作的样例都会被判非法。
+    ok(def.nodes.filter((n) => n.type === "execute").every((n) => ["shell", "dsh", "notify", "native", "compute"].includes(n.config.action)),
+      names[i] + " execute 的 action 都在白名单里（shell/dsh/notify/native/compute）");
+    // native / compute 都靠 bridge 指明具体动作，缺了它执行器无从下手。
+    ok(def.nodes.filter((n) => n.type === "execute" && ["native", "compute"].includes(n.config.action))
+        .every((n) => String(n.config.bridge || "").length > 0),
+      names[i] + " native / compute 节点都带 bridge");
     ok(def.edges.every((e) => ids.includes(e.from) && ids.includes(e.to) && e.from !== e.to),
       names[i] + " 连线两端都存在且不是自环");
     ok(def.edges.every((e) => (e.when === "" || e.when === "true" || e.when === "false") &&

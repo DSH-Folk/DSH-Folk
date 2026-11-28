@@ -105,8 +105,13 @@ object DshHostPrompt {
      *
      * 两个插件各有各的内容与版本：改工作流插件不该让宿主提示词插件被重写一遍（反之亦然）。
      * 版本号是 [ensureInstalled] 重新落盘的唯一依据，共用一份会让「只改了一个」也全量重写。
+     *
+     * 2 这一次是 v3 格式同步：FORMAT 里的 schemaVersion 从 1 改成 3，并补上 native /
+     * compute 两类动作与数据边（kind / fromPin / toPin）的说明。**必须抬版本**，否则
+     * 老设备看到"版本一样"就不会覆盖，容器里那份 .mjs 永远停留在旧的 v1 格式 ——
+     * 而那正是"文档说 v1、校验器要 v3"这个事故的成因之一。
      */
-    private const val WORKFLOW_PLUGIN_REV = 1
+    private const val WORKFLOW_PLUGIN_REV = 2
     private const val KEY_WORKFLOW_PLUGIN_REV = "workflow_plugin_rev"
 
     /** 要落盘与挂 patch 的插件清单（顺序即 patch 里的顺序）。 */
