@@ -203,6 +203,48 @@ must(/startDestinationId\b/.test(shellHostImpl) && /saveState = true/.test(shell
 must(/runCatching \{ navController\.graph \}/.test(shellHostImpl),
   "ShellHost.navigate 没有保护 navController.graph 未初始化的情况（会闪退）");
 
+// ── 扩展启停统一「重启后生效」（第二批 ①②）─────────────────────────────
+const engine = read("app/src/main/java/me/bmax/apatch/dsh/ext/ExtensionEngine.kt");
+const pluginScreen = read("app/src/main/java/me/bmax/apatch/ui/screen/DshPluginScreen.kt");
+
+// 启动快照：没有它，界面判不出"改了但还没生效"（loadedIds 是活的，永远与 enabled 一致）。
+must(/var bootLoadedIds: Set<String>/.test(engine),
+  "ExtensionEngine 缺 bootLoadedIds：界面无法判断「待重启」");
+must(/fun needsRestart\(id: String, enabled: Boolean\)/.test(engine),
+  "ExtensionEngine 缺 needsRestart：待重启判据必须收在引擎里，界面不该自己拼");
+must(/markSessionMutated/.test(engine),
+  "缺 markSessionMutated：装/更/卸过的扩展要能单独标出来");
+
+// 停用**不能**再立即 unload。
+//
+// 真机教训：接管外壳的扩展（极简启动壳）被停用时，unload 会撤掉它整棵界面注册，
+// 用户正看着的启动屏当场被扯掉 —— 而他只是"想关掉试试"。
+must(!/ExtensionRegistry\.setEnabled\(appCtx, record\.id, false\)\s*\n[^}]*ExtensionEngine\.unload/.test(pluginScreen),
+  "停用仍在立即 unload：接管外壳的扩展会被半路扯掉，界面当场撕裂");
+
+// 卸载必须当场 unload（文件马上要删，留着实例跑更糟），但要弹重启提示。
+must(/ExtensionEngine\.markSessionMutated\(record\.id\)/.test(pluginScreen),
+  "卸载后没标 sessionMutated：卡片不会显示「待重启」");
+
+// 重启入口：exitProcess(0) 才是安全的 —— 走异常会被崩溃熔断误判。
+const restart = read("app/src/main/java/me/bmax/apatch/ui/AppRestart.kt");
+must(/exitProcess\(0\)/.test(restart),
+  "AppRestart 必须用 exitProcess(0)：走异常退出会被 ExtensionSafetyGuard 误判成崩溃");
+must(!/throw |Exception\(/.test(restart),
+  "AppRestart 不该抛异常退出（会被熔断当成扩展崩溃）");
+must(/FLAG_ACTIVITY_NEW_TASK or Intent\.FLAG_ACTIVITY_CLEAR_TASK/.test(restart),
+  "重启要 NEW_TASK|CLEAR_TASK：否则旧界面留在返回栈里，用户按返回会退回已失效的状态");
+
+// 「待重启」的视觉：标签 + 灰色开关轨道，两样都要（只给标签，扫视列表容易漏）。
+must(/dsh_ext_pending_restart/.test(pluginScreen),
+  "卡片没有「待重启」标签");
+must(/SwitchDefaults\.colors\([\s\S]{0,200}outlineVariant/.test(pluginScreen),
+  "待重启时开关轨道没调灰：只靠小字标签，扫视列表时容易漏");
+
+// 电源按钮只在扩展页出现：插件/脚本的变更不需要重启，放上去会淹掉真正需要的场景。
+must(/group == GROUP_EXTENSIONS[\s\S]{0,200}PowerSettingsNew/.test(pluginScreen),
+  "扩展页右上角缺电源按钮（用户看完「待重启」后没有立刻能按的出口）");
+
 
 // ---- 8e. minAppVersion：扩展依赖新宿主 API 时，旧宿主必须拒绝加载 ----
 must(/minAppVersion/.test(loader) && /DshRuntime\.appSatisfies\(required\)/.test(loader),

@@ -90,7 +90,7 @@ import me.bmax.apatch.res.R as CoreR
 fun ExtensionMarketSheet(
     onDismiss: () -> Unit,
     /** 安装成功后回调（由调用方重读列表）。 */
-    onInstalled: () -> Unit,
+    onInstalled: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -156,7 +156,7 @@ fun ExtensionMarketSheet(
             ExtensionMarket.install(context, entry).fold(
                 onSuccess = { mf ->
                     message = context.getString(CoreR.string.dsh_ext_market_done, mf.name)
-                    onInstalled()
+                    onInstalled(mf.name)
                     // 装完立刻重读已装表：那一行要从「安装」翻成 ✓，不能等下次开弹层
                     refreshInstalled()
                 },

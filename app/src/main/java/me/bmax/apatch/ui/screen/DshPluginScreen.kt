@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Segment
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Storefront
@@ -61,6 +62,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -98,6 +100,7 @@ import me.bmax.apatch.dsh.DshEnv
 import me.bmax.apatch.dsh.DshHostPrompt
 import me.bmax.apatch.dsh.DshPlugin
 import me.bmax.apatch.dsh.DshPluginRepo
+import me.bmax.apatch.ui.AppRestart
 import me.bmax.apatch.ui.screen.settings.UserscriptAddFab
 import me.bmax.apatch.ui.screen.settings.UserscriptsContent
 import me.bmax.apatch.ui.screen.settings.rememberUserscriptInstallRequest
@@ -268,6 +271,9 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                                 snackBarHost.showSnackbar(
                                     context.getString(CoreR.string.dsh_ext_installed_ok, it.name),
                                 )
+                                // 刚装进来的扩展还没被加载过（不在启动快照里），必须重启才跑得起来。
+                                ExtensionEngine.markSessionMutated(it.id)
+                                restartPrompt = it.name
                                 extensionRefresh++
                             },
                             onFailure = { e ->
@@ -375,6 +381,9 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                                                     snackBarHost.showSnackbar(
                                                         context.getString(CoreR.string.dsh_ext_installed_ok, it.name),
                                                     )
+                                                    // 刚装进来的扩展还没被加载过（不在启动快照里），必须重启才跑得起来。
+                                                    ExtensionEngine.markSessionMutated(it.id)
+                                                    restartPrompt = it.name
                                                     extensionRefresh++
                                                 },
                                                 onFailure = { e ->
@@ -418,7 +427,15 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                     onDismiss = { showMarket = false },
                     // 装完只重读列表、不自动启用：信任确认必须是用户看得见的那一步，
                     // 市场替用户点掉它等于绕过「这个扩展将获得完整权限」的告知。
-                    onInstalled = { extensionRefresh++ },
+                    onInstalled = { name ->
+                        // 市场装完同样要重启才跑得起来：扩展是 dex，宿主启动时才加载。
+                        // 这里只弹窗提示，**不**在这里 markSessionMutated ——
+                        // 回调给的是显示名，而「待重启」判据用的是 id，拿名字去标会标不上。
+                        // 新装的扩展本来就不在启动快照里，needsRestart 会自然判成待重启，
+                        // 不需要额外标记。
+                        restartPrompt = name
+                        extensionRefresh++
+                    },
                 )
             }
         }
@@ -464,6 +481,23 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                 // 三页都给搜索：扩展页按 名称/id/说明/声明能力 过滤（与插件页同一套「过滤已加载列表」语义）。
                 searchEnabled = true,
                 dropdownContent = {
+                    // 「重启应用」只在扩展页出现。
+                    //
+                    // 为什么只给扩展页：插件页/脚本页的变更不需要重启（插件是容器里的 npm 包，
+                    // 脚本是运行期注入的），给它们也放一颗只会让用户以为"什么都要重启"，
+                    // 反而把真正需要重启的那个场景淹掉。
+                    //
+                    // 为什么还要这颗按钮：扩展的启停/装卸要重启才生效，而"待重启"标签只是
+                    // 提示。用户看完提示后需要一个**立刻能按**的出口 —— 否则他得自己去
+                    // 最近任务里划掉 App 再打开，那是普通用户想不到的操作。
+                    if (group == GROUP_EXTENSIONS) {
+                        IconButton(onClick = { confirmRestartApp = true }) {
+                            Icon(
+                                Icons.Outlined.PowerSettingsNew,
+                                contentDescription = stringResource(CoreR.string.dsh_ext_restart_now),
+                            )
+                        }
+                    }
                     // 刷新只对插件那组有意义；脚本那组的「重读列表」在安装/删除后自己会做。
                     if (group == GROUP_PLUGINS) {
                         IconButton(onClick = { viewModel.refresh() }) {
@@ -899,6 +933,9 @@ private fun DshPluginList(
         viewModel.plugins.firstOrNull { (it.pkg.ifEmpty { it.id }) == id }
     }
 
+    // 右上角电源按钮的二次确认（重启会打断当前操作，必须问一句）。
+    var confirmRestartApp by remember { mutableStateOf(false) }
+
     // 「移除」的二次确认态：存的是列表键，同一时刻最多一项是红的。
     // 第一下只变红，第二下才真的卸载；点别处、8 秒不动、列表刷新都会复位。
     var pendingUninstall by remember { mutableStateOf<String?>(null) }
@@ -1112,6 +1149,9 @@ private fun ExtensionsPane(
     // 范式与下方插件列表的 pendingUninstall 完全一致（第一下只变红、第二下才执行，
     // 点别处 / 8 秒 / 滚动 / 列表重读都会复位）。同一页里两种「移除」手感不同是最糟的。
     var pendingUninstall by remember { mutableStateOf<String?>(null) }
+    // 刚做完需要重启才生效的操作时，记下扩展名用于弹窗（null = 不弹）。
+    // 存名字而不是布尔：弹窗里要写「XX 已移除，是否立即重启」，用户才知道是哪件事触发的。
+    var restartPrompt by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
     LaunchedEffect(pendingUninstall) {
         if (pendingUninstall != null) {
@@ -1191,6 +1231,9 @@ private fun ExtensionsPane(
                     ExtensionItem(
                         record = record,
                         removeArmed = pendingUninstall == record.id,
+                        // 判据在 ExtensionEngine 里（启动快照 vs 当前 enabled + 本次会话装/更/卸）。
+                        // 放那边是因为它需要的是进程级状态，界面不该自己拼。
+                        pendingRestart = ExtensionEngine.needsRestart(record.id, record.enabled),
                         onClick = { detailId = record.id },
                         onConfigClick = {
                             // 点「配置」= 明确的「我要看这一个」，顺手把红色移除态撤掉
@@ -1205,10 +1248,19 @@ private fun ExtensionsPane(
                                 trustRecord = record
                             } else {
                                 ExtensionRegistry.setEnabled(appCtx, record.id, false)
-                                // 关掉不只是「下次启动别加载」：这个实例现在还在内存里跑，
-                                // 它注册的 Hook / SPI / UI 槽位都还挂着。立即卸掉，否则开关
-                                // 显示「未启用」而扩展的行为还在 —— 那是最容易误判的一种状态。
-                                ExtensionEngine.unload(appCtx, record.id)
+                                // **不立即 unload**，只写盘 + 标「待重启」。
+                                //
+                                // 原来这里会马上 ExtensionEngine.unload：好处是开关与内存状态
+                                // 立刻对齐，坏处是——它把「停用」变成了一次运行期拆卸。
+                                // 对一个只是插了几个 Hook 的扩展没问题，但对**接管外壳**的
+                                // 扩展（极简启动壳）就是灾难：unload 会撤掉它的整棵界面注册，
+                                // 用户正看着的启动屏当场被扯掉，露出宿主原来的四 Tab 外壳，
+                                // 而他刚才只是想"关掉它试试"。
+                                //
+                                // 现在启停统一为「重启后生效」：开关立刻反映意愿（已落盘），
+                                // 界面上标「待重启」，真正的装卸发生在下次冷启动。
+                                // 这样也顺带消掉了"开关显示未启用、行为还在"的困惑 ——
+                                // 因为界面上明确写着还没生效。
                                 refreshTick++
                             }
                             // 打开的方向不在这里生效：先走信任确认（见下面的信任对话框），
@@ -1218,10 +1270,19 @@ private fun ExtensionsPane(
                             if (pendingUninstall == record.id) {
                                 // 第二下：确认过了。先卸载再删目录 —— 反过来的话 onUnload 跑在
                                 // 目录已经消失之后，扩展自己收尾时会踩空。
+                                //
+                                // 卸载**必须**当场 unload（与"停用"不同）：文件马上要被删掉，
+                                // 留着一个指向已删除目录的实例在内存里跑，比撕裂界面更糟 ——
+                                // 它的 onUnload 也永远跑不到了。
+                                //
+                                // 但接管外壳的扩展被卸载时仍会撕裂界面，所以卸完立刻弹重启确认，
+                                // 让用户把"界面变了"和"需要重启"关联起来。
                                 pendingUninstall = null
                                 val appCtx = context.applicationContext
                                 ExtensionEngine.unload(appCtx, record.id)
                                 ExtensionRegistry.remove(appCtx, record.id)
+                                ExtensionEngine.markSessionMutated(record.id)
+                                restartPrompt = record.name
                                 refreshTick++
                             } else {
                                 // 第一下：只进入确认态，什么都不删
@@ -1258,6 +1319,60 @@ private fun ExtensionsPane(
     }
 
     // 信任确认：把「它会以完整权限运行」这件事说清楚，并列出扩展自己声明的能力。
+    // 右上角电源按钮的确认框。
+    //
+    // 与 restartPrompt 分开两个弹窗：那个是"刚做完某个操作，提示你重启"，
+    // 这个是"我要主动重启" —— 前者有具体对象（某个扩展），后者没有。
+    // 合成一个会让文案在两种场景下都不对劲。
+    if (confirmRestartApp) {
+        AlertDialog(
+            onDismissRequest = { confirmRestartApp = false },
+            title = { Text(stringResource(CoreR.string.dsh_ext_restart_title)) },
+            text = { Text(stringResource(CoreR.string.dsh_ext_restart_confirm_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRestartApp = false
+                    AppRestart.restart(context)
+                }) {
+                    Text(stringResource(CoreR.string.dsh_ext_restart_now))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRestartApp = false }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            },
+        )
+    }
+
+    // 扩展状态变更后的重启确认。
+    //
+    // 为什么必须问一句而不是静默重启：用户可能刚装完扩展还想看看它的配置页，
+    // 也可能一次装了好几个。自动重启会把他的操作打断，而且"App 突然自己关了"
+    // 是很吓人的体验。给一个明确的「稍后」出口，让他自己决定什么时候重启。
+    restartPrompt?.let { name ->
+        AlertDialog(
+            onDismissRequest = { restartPrompt = null },
+            title = { Text(stringResource(CoreR.string.dsh_ext_restart_title)) },
+            text = { Text(stringResource(CoreR.string.dsh_ext_restart_body, name)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    restartPrompt = null
+                    // AppRestart 用 exitProcess(0)：正常退出码，不经过 uncaughtException，
+                    // 所以不会被崩溃熔断误判成"扩展连续崩溃"。
+                    AppRestart.restart(context)
+                }) {
+                    Text(stringResource(CoreR.string.dsh_ext_restart_now))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { restartPrompt = null }) {
+                    Text(stringResource(CoreR.string.dsh_ext_restart_later))
+                }
+            },
+        )
+    }
+
     trustRecord?.let { rec ->
         AlertDialog(
             onDismissRequest = { trustRecord = null },
@@ -1287,10 +1402,10 @@ private fun ExtensionsPane(
                     ExtensionRegistry.setEnabled(appCtx, rec.id, true)
                     trustRecord = null
                     refreshTick++
-                    // 启用后要重启才真正加载（运行期不做热加载，理由见 onToggle）
-                    scope.launch {
-                        snackBarHost.showSnackbar(context.getString(CoreR.string.dsh_ext_restart_hint))
-                    }
+                    // 启用后要重启才真正加载（运行期不做热加载，理由见 onToggle）。
+                    // 用弹窗而不是 Snackbar：Snackbar 几秒就消失，用户很可能正好没看到，
+                    // 然后以为"启用了但没反应"。弹窗必须给一个明确的「现在重启 / 稍后」。
+                    restartPrompt = rec.manifest.name
                 }) {
                     Text(stringResource(CoreR.string.dsh_ext_trust_accept))
                 }
@@ -1391,6 +1506,8 @@ private fun ExtensionSafeModeBanner(
 private fun ExtensionItem(
     record: ExtensionRecord,
     removeArmed: Boolean,
+    /** 这个扩展的状态改了但还没生效（重启才生效）。 */
+    pendingRestart: Boolean,
     onToggle: (Boolean) -> Unit,
     onRemoveClick: () -> Unit,
     onConfigClick: () -> Unit,
@@ -1450,6 +1567,18 @@ private fun ExtensionItem(
                                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                        // 「待重启」与「未启用」是两件事，可以同时出现：
+                        //  - 未启用 = 用户已表达"不要它"（已落盘）
+                        //  - 待重启 = 这个意愿（或刚装/刚更的文件）还没生效
+                        // 只标"未启用"的话，用户会以为已经关掉了，而它其实还在跑。
+                        if (pendingRestart) {
+                            Spacer(Modifier.size(6.dp))
+                            ModuleLabel(
+                                text = stringResource(CoreR.string.dsh_ext_pending_restart),
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                        }
                     }
                 }
                 ModuleLabel(
@@ -1468,7 +1597,21 @@ private fun ExtensionItem(
                     },
                 )
                 Spacer(Modifier.size(8.dp))
-                Switch(checked = record.enabled, onCheckedChange = onToggle)
+                // 待重启时把轨道调灰：一眼能看出"这个开关还没真正生效"。
+                // 只靠标签的话，用户扫视列表时容易漏掉那颗小字。
+                Switch(
+                    checked = record.enabled,
+                    onCheckedChange = onToggle,
+                    colors = if (pendingRestart) {
+                        SwitchDefaults.colors(
+                            checkedTrackColor = MaterialTheme.colorScheme.outlineVariant,
+                            checkedThumbColor = MaterialTheme.colorScheme.surfaceVariant,
+                            uncheckedTrackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        )
+                    } else {
+                        SwitchDefaults.colors()
+                    },
+                )
             }
 
             if (caps.isNotEmpty()) {

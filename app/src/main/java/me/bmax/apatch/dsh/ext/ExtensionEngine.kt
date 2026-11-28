@@ -24,6 +24,53 @@ object ExtensionEngine {
     val loadedIds: Set<String> get() = loaded.keys.toSet()
 
     /**
+     * **进程启动时**加载成功的扩展 id 快照，此后不再变。
+     *
+     * ## 为什么需要它
+     *
+     * 扩展的启用/停用要重启才真正生效。界面必须能告诉用户"这个开关还没生效"，
+     * 而判断依据只能是"现在启用的状态" vs "进程启动时到底加载了谁" ——
+     * 用 [loadedIds] 不行：它是活的，停用时会立刻变，两者永远相等，界面看不出差异。
+     *
+     * 快照在 [bootstrap] 结束时一次性写入，之后只读。
+     */
+    @Volatile
+    var bootLoadedIds: Set<String> = emptySet()
+        private set
+
+    /**
+     * 本次会话内被**安装 / 更新 / 卸载**过的扩展 id。
+     *
+     * 这三种操作也会让"已落盘的状态"与"内存里跑的东西"分叉，但分叉方式与启停不同：
+     * 新装的扩展还没被加载过（不在 [bootLoadedIds] 里），卸载的扩展文件已删。
+     * 单靠 bootLoadedIds 与 enabled 比较判不出这些情况，所以单独记一份。
+     *
+     * 只在内存里：进程重启后自然清空，那时所有状态都已经一致了。
+     */
+    private val sessionMutated = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** 本次会话内装/更/卸过的扩展 id 快照（给界面判断「待重启」用）。 */
+    val sessionMutatedIds: Set<String> get() = sessionMutated.toSet()
+
+    /** 记一次会话内变更（安装/更新/卸载成功后调用）。 */
+    fun markSessionMutated(id: String) {
+        sessionMutated.add(id)
+    }
+
+    /**
+     * 某个扩展是否「改了但还没生效」。
+     *
+     * 两种判据：
+     * 1. **启停分叉**：进程启动时它在/不在 [bootLoadedIds] 里，与它现在的 enabled 不一致；
+     * 2. **装/更/卸**：本次会话动过它的文件。
+     *
+     * 用户来回切回原状态时第 1 条会自动消解（这正是我们想要的：改回原样就等于没改）；
+     * 第 2 条不会消解 —— 装过就是装过，必须重启才能让新代码跑起来。
+     */
+    fun needsRestart(id: String, enabled: Boolean): Boolean =
+        (id in bootLoadedIds) != enabled || id in sessionMutated
+
+    /**
      * 启动时加载所有「已启用且没被熔断」的扩展。
      *
      * 由 APatchApp.onCreate 在 [ExtensionSafetyGuard.checkAndEnforce] 之后调用。
@@ -86,6 +133,8 @@ object ExtensionEngine {
                 me.bmax.apatch.dsh.ext.seam.HostEvents.extensionEnabled(rec.id)
             }
             ExtensionBootPipeline.markBootstrapped()
+            // 写快照：此后 loadedIds 再怎么变，这份"启动时到底跑了谁"都不动。
+            bootLoadedIds = loaded.keys.toSet()
             ExtLog.info("已加载 " + loaded.size + " 个扩展")
             // 运行时如果已经装好，立刻通知一次：扩展靠这个时机往容器里装命令。
             // 没装好就等 install 完成时的那次通知（见 notifyContainerReady）。
