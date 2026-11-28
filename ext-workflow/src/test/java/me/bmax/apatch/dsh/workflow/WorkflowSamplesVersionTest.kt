@@ -47,7 +47,7 @@ class WorkflowSamplesVersionTest {
     private fun readSamples(): Map<String, String> {
         val src = findRuntimeScripts()
         val re = Regex(
-            "\"([a-z0-9-]+)\" to \"\"\"([\\s\\S]*?)\"\"\"\"",
+            "\"([a-z0-9-]+)\" to \"\"\"([\\s\\S]*?)\"\"\"",
             RegexOption.IGNORE_CASE,
         )
         val out = LinkedHashMap<String, String>()
@@ -58,6 +58,18 @@ class WorkflowSamplesVersionTest {
             if (body.contains("schemaVersion") && body.contains("\"nodes\"")) {
                 out[name] = body.trim()
             }
+        }
+        // 空结果必须立刻炸，而且要说清是"抠取失效"而不是"样例没了"。
+        //
+        // 真机上踩过：正则少写一个引号，一份都匹配不到，于是所有断言都在空集合上
+        // 空转 —— "数量等于 4" 失败、"v3-wiring 存在" 失败，看起来像样例被删了，
+        // 实际是这条测试自己坏了。断言信息把人引向了错误的方向。
+        if (out.isEmpty()) {
+            throw AssertionError(
+                "一份样例都没抠到 —— 是这里的正则失效了，不是样例没了。" +
+                    "样例在源码里的形状是：\"name\" to \"\"\"...\"\"\"，" +
+                    "改过样例写法就要同步改这条正则。",
+            )
         }
         return out
     }
