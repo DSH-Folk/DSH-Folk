@@ -56,13 +56,14 @@ class WorkflowSamplesVersionTest {
             val body = m.groupValues[2]
             // 只收看起来像流程定义的块（含 schemaVersion），避免误抓别的多行字符串
             if (body.contains("schemaVersion") && body.contains("\"nodes\"")) {
-                // 源码里的 "${D}" 是 **Kotlin 字符串模板拼接**，运行期真实值是 "$"。
+                // 源码里那个 D 占位（美元符加花括号包住 D）是 Kotlin 字符串模板拼接，
                 // 直接拿源码文本去 JSON.parse 会炸（它不是合法 JSON 转义），而这份测试读的
                 // 正是源码，所以必须在这里还原。
                 //
-                // 样例为什么这么写：Kotlin raw string 里遇到 ${ 就会当成模板求值，
-                // 想写出字面量的运行期变量占位，只能把 $ 单独拼进去。
-                out[name] = body.trim().replace("${D}", "$")
+                // 运行期真实值是单个美元符。样例为什么这么写：Kotlin raw string 里
+                // 遇到美元符紧跟花括号就会当成模板求值，想写字面量只能把美元符单独拼进去。
+                // 下面这行也必须用拼接，直接写会被当成模板求值。
+                out[name] = body.trim().replace("$" + "{D}", "$")
             }
         }
         // 空结果必须立刻炸，而且要说清是"抠取失效"而不是"样例没了"。
