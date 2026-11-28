@@ -229,6 +229,104 @@ must(!/setEnabled\(appCtx, record\.id, false\)\s*\n[^}]{0,400}?ExtensionEngine\.
 must(/ExtensionEngine\.markSessionMutated\(record\.id\)/.test(pluginScreen),
   "卸载后没标 sessionMutated：卡片不会显示「待重启」");
 
+// ── #16b：「待重启」判据必须以启动快照为唯一基准 ─────────────────────────
+//
+// 3.2.1 引入了 bootLoadedIds / sessionMutatedIds / needsRestart，但判据把两件事混成了
+// 一个函数，于是两个方向都反了（真机踩过）：
+//   a. **停用不弹窗**：启动时加载过、现在停用 —— 它还在内存里跑着，却没有任何提示；
+//   b. **关了再开又弹窗**：停用后又打开 = 回到启动时的原样，却照样逼用户重启。
+// 修法是把判据拆开：弹窗只看启动快照（toggleNeedsRestart），
+// 卡片标签才把装/更/卸的标记并进来（needsRestart）。
+{
+  // 取一段源码：从 startMarker 起、到 endMarker 前（找不到 endMarker 就取到结尾）。
+  // 不用固定长度窗口：窗口会随注释增删而漂，断言就会变成"碰巧绿"。
+  const between = (src, startMarker, endMarker) => {
+    const i = src.indexOf(startMarker);
+    if (i < 0) return "";
+    const j = endMarker ? src.indexOf(endMarker, i + startMarker.length) : -1;
+    return j < 0 ? src.slice(i) : src.slice(i, j);
+  };
+
+  // 引擎侧：弹窗判据只能读启动快照，绝不能把 sessionMutated 掺进来。
+  // 掺进来就复活「关了再开又弹窗」：装过的扩展被关掉再打开，标记还在，
+  // 「改了但没生效」就永远为真。
+  const toggleBody = between(engine2, "fun toggleNeedsRestart(", "fun needsRestart(");
+  must(toggleBody.length > 0,
+    "缺 ExtensionEngine.toggleNeedsRestart：启停弹窗的判据没被单独收出来（#16b）");
+  must(/id in bootLoadedIds/.test(toggleBody) && /!= newEnabled/.test(toggleBody),
+    "toggleNeedsRestart 不是「(id in bootLoadedIds) != newEnabled」：弹窗判据的唯一基准必须是启动快照");
+  must(!/sessionMutated/.test(toggleBody),
+    "toggleNeedsRestart 掺进了 sessionMutated：装过的扩展「关了再开」会再次误弹重启窗（#16b 反转 b）");
+  // needsRestart 只负责卡片标签：它必须在 toggleNeedsRestart 之上再并上会话标记，
+  // 否则「刚装好、还没重启」的扩展卡片上不会显示「待重启」。
+  const needBody = between(engine2, "fun needsRestart(", "fun bootstrap(");
+  must(/toggleNeedsRestart\(id, enabled\)/.test(needBody) && /sessionMutated/.test(needBody),
+    "needsRestart（卡片「待重启」标签）没有同时看「启停分叉」与「装/更/卸标记」");
+  // 装完又卸掉 / 停用时要把标记撤掉：留着就是一个永远不兑现的提示。
+  must(/fun clearSessionMutated\(id: String\)/.test(engine2),
+    "缺 clearSessionMutated：装完又卸掉/停用的扩展会永远挂着「待重启」");
+  // 卸载提示要按「本次会话是否真的加载过」分两路，判据必须能在 unload 之前问。
+  must(/fun wasLoadedInSession\(id: String\): Boolean/.test(engine2),
+    "缺 wasLoadedInSession：卸载时无法区分「卸已加载」与「卸未加载」");
+  const wasBody = between(engine2, "fun wasLoadedInSession(", "fun unload(");
+  must(/bootLoadedIds/.test(wasBody),
+    "wasLoadedInSession 没有看启动快照：卸载已加载扩展会被当成「没加载过」而不提示");
+
+  // 界面侧 a：**停用**只在「重启真的会改变运行状态」时弹窗。
+  // 只断「调了 toggleNeedsRestart」不够 —— 顺序才是有意义的：
+  // 它必须出现在 onRequestRestart 之前，也就是弹窗被它守着。
+  const offBody = between(
+    pluginScreenCode,
+    "ExtensionRegistry.setEnabled(appCtx, record.id, false)",
+    "// **不立即 unload**",
+  );
+  must(offBody.length > 0, "找不到扩展卡片「停用」那条分支（判据失去了锚点）");
+  must(/ExtensionEngine\.toggleNeedsRestart\(record\.id, false\)/.test(offBody),
+    "停用没有用 toggleNeedsRestart 判要不要弹窗：启动时加载过的扩展被停用会**静默**（#16b 反转 a）");
+  {
+    const guard = offBody.indexOf("ExtensionEngine.toggleNeedsRestart(record.id, false)");
+    const prompt = offBody.indexOf("onRequestRestart(");
+    must(prompt > guard,
+      "停用分支里 onRequestRestart 没有被 toggleNeedsRestart 守着（顺序反了 = 无条件弹窗）");
+  }
+
+  // 界面侧 b：**重新启用**（信任确认那一下）同样只在必要时弹窗。
+  // 「关了再开」就走这条路径 —— 无条件 onRequestRestart 就是那处反转。
+  const onBody = between(
+    pluginScreenCode,
+    "ExtensionRegistry.setEnabled(appCtx, rec.id, true)",
+    "dsh_ext_trust_accept",
+  );
+  must(onBody.length > 0, "找不到「信任确认后启用」那条分支（判据失去了锚点）");
+  must(/if \(ExtensionEngine\.toggleNeedsRestart\(rec\.id, true\)\)/.test(onBody),
+    "启用没有用 toggleNeedsRestart 守着弹窗：「关了再开」会为一次什么都没变的操作逼用户重启（#16b 反转 b）");
+  {
+    const guard = onBody.indexOf("toggleNeedsRestart(rec.id, true)");
+    const prompt = onBody.indexOf("onRequestRestart(");
+    must(prompt > guard, "启用分支里 onRequestRestart 出现在判据之前（等于无条件弹窗）");
+  }
+
+  // 界面侧 c：**卸载**分「已加载 / 未加载」两路。
+  // 关键在顺序：unload 会把 id 从内存里摘掉，之后再也问不出"加载过没有"。
+  {
+    const iAsk = pluginScreenCode.indexOf("ExtensionEngine.wasLoadedInSession(record.id)");
+    const iUnload = pluginScreenCode.indexOf("ExtensionEngine.unload(appCtx, record.id)");
+    const iMark = pluginScreenCode.indexOf("ExtensionEngine.markSessionMutated(record.id)");
+    must(iAsk >= 0, "卸载前没问 wasLoadedInSession：卸未加载的扩展也会弹重启（#16b 第 2 条）");
+    must(iUnload >= 0 && iAsk < iUnload,
+      "wasLoadedInSession 必须在 ExtensionEngine.unload 之前调用（unload 之后再问永远是 false）");
+    must(iMark >= 0 && iUnload < iMark,
+      "卸载后没标 sessionMutated：卸掉已加载的扩展不会显示「待重启」");
+    // 标记必须落在 if (wasLoaded) 分支里 —— 无条件标就等于两条路又合并了。
+    must(/if \(wasLoaded\) \{[\s\S]{0,400}?ExtensionEngine\.markSessionMutated\(record\.id\)/
+      .test(pluginScreenCode),
+      "markSessionMutated 不在 if (wasLoaded) 分支里：卸「未加载」的扩展也会被标成待重启");
+    must(/else \{[\s\S]{0,400}?ExtensionEngine\.clearSessionMutated\(record\.id\)/
+      .test(pluginScreenCode),
+      "卸载「未加载」的那一路没有 clearSessionMutated：刚装好又卸掉的扩展会永远挂「待重启」");
+  }
+}
+
 // 重启入口：exitProcess(0) 才是安全的 —— 走异常会被崩溃熔断误判。
 const restart = read("app/src/main/java/me/bmax/apatch/ui/AppRestart.kt");
 must(/exitProcess\(0\)/.test(restart),

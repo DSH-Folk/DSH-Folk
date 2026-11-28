@@ -275,6 +275,91 @@ ok(/fromHold -> false/.test(SRC.engineHarness), "HOLD 不会拉起容器（纯 s
   ok(/\/workflow\/status/.test(body) && /\/workflow\/cancel/.test(body), "CLI 覆盖状态与取消");
 }
 
+console.log("\u2500 #8b 退出码不靠猜（#12a）+ 取消终态严格是 canceled（#12c）");
+{
+  // ── #12a：74% 的 exitCode: -1 误报 ──
+  //
+  // 根因不是「命令失败了」，而是**读流与取退出码的竞态**：stdout 到 EOF 不代表进程已被回收，
+  // 这段窗口里 exitValue() 抛 IllegalThreadStateException，旧写法的 getOrDefault(-1) 把异常
+  // 当成退出码。两条修法都必须钉住，缺一条就还有误报：
+  //   1) 先排空管道、再 waitFor 取真值；
+  //   2) proot 包装里注入 `__DSH_RC__=%d` 哨兵，输出里回读，作为 exitValue 的兜底。
+  ok(/import java\.util\.concurrent\.TimeUnit/.test(SRC.engine), "引擎 import 了 TimeUnit（waitFor 带超时）");
+  ok(/private const val RC_SENTINEL_PREFIX = "__DSH_RC__="/.test(SRC.engine),
+    "哨兵前缀是 __DSH_RC__=（宿主自己注入，不会与用户输出撞名）");
+  // 命令末尾注入：用 `;` 而不是 `&&`（失败时也必须拿到它自己的退出码），
+  // 并且前置换行（命令以 # 注释结尾时哨兵不会被吃进注释）。
+  ok(/val wrapped = cmd \+ RC_SENTINEL_SCRIPT/.test(SRC.engine), "exec 前把哨兵脚本拼到命令末尾");
+  ok(/__RC=\\\$\?;/.test(SRC.engine), "哨兵脚本用 ; 连接（&& 会让失败的命令跳过哨兵）");
+  ok(/printf/.test(SRC.engine) && /RC_SENTINEL_PREFIX/.test(SRC.engine), "哨兵把退出码打进输出流");
+  ok(/"\\n__RC=/.test(SRC.engine), "哨兵脚本前置换行（防注释吞行）");
+  // 哨兵行必须被剥掉：留着会污染 outputTail，下游 extract / 判断节点会读到宿主注入的那一行。
+  // 剥离必须**真的生效**：判据落在「解析成功后 return@forEach」这一段上，
+  // 只看"出现过 startsWith 和 return@forEach"是能被空壳代码骗过去的（改 if(false) 也照样通过）。
+  const stripFrom = SRC.engine.indexOf("val rc = if (trimmed.startsWith(RC_SENTINEL_PREFIX))");
+  const stripTo = SRC.engine.indexOf("synchronized(sb) {", stripFrom);
+  const strip = stripFrom > 0 && stripTo > stripFrom ? SRC.engine.slice(stripFrom, stripTo) : "";
+  ok(/if \(rc != null\) \{/.test(strip) && /return@forEach/.test(strip),
+    "哨兵行从输出里剥离（不进 outputTail）");
+  ok(strip.length > 0 && strip.indexOf("return@forEach") > strip.indexOf("if (rc != null)"),
+    "剥离发生在「解析成功」之后（不是无条件跳过这一行）");
+  // 顺序是这条修复的**全部要点**：waitFor 必须在 exitValue 之前。
+  const waitAt = SRC.engine.indexOf("proc.waitFor(RC_WAIT_MS, TimeUnit.MILLISECONDS)");
+  const exitAt = SRC.engine.indexOf("val real = runCatching { proc.exitValue() }");
+  ok(waitAt > 0 && exitAt > waitAt, "先排空管道 + waitFor 回收进程，再取 exitValue（顺序不能反）");
+  ok(/if \(!reaped\) runCatching \{ proc\.destroyForcibly\(\) \}/.test(SRC.engine),
+    "waitFor 超时则强杀（不把线程钉在等不到的进程上）");
+  ok(/val code = real \?: sentinel \?: -1/.test(SRC.engine),
+    "退出码兜底链：真实退出码 → 哨兵 → -1（-1 只在连哨兵都没有时出现）");
+  ok(!/exitValue\(\) \}\.getOrDefault\(-1\)/.test(SRC.engine),
+    "不再把 exitValue 的异常直接读成 -1（74% 误报的成因）");
+  ok(/退出码不一致/.test(SRC.engine), "真实退出码与哨兵不一致时留日志（不静默吞掉）");
+
+  // ── #12c：取消后终态必须是 canceled，不是 step_failed:<id> ──
+  ok(/private val cancelRequested = ConcurrentHashMap\.newKeySet<String>\(\)/.test(SRC.engine),
+    "取消标志是并发安全的集合（置位后所有线程立即可见）");
+  const cancelBody = SRC.engine.slice(
+    SRC.engine.indexOf("fun cancel(ctx: Context, runId: String, reason: String): Boolean"),
+    SRC.engine.indexOf("fun status(ctx: Context, runId: String): WorkflowRun?"));
+  const flagAt = cancelBody.indexOf("cancelRequested.add(runId)");
+  const killAt = cancelBody.indexOf("destroyForcibly()");
+  ok(flagAt > 0 && killAt > flagAt, "**先置位再杀进程**（反了就会读到被 SIGKILL 留下的 137）");
+  // 收尾分支优先判取消：这个判断必须出现在 step_failed 之前，否则一次取消仍会被记成失败。
+  const cancelWrap = SRC.engine.slice(
+    SRC.engine.indexOf("outputs[node.id] = output"),
+    SRC.engine.indexOf('failRun(ctx, runId, "step_failed:${node.id}")'));
+  const wrapAt = cancelWrap.indexOf("if (cancelRequested.contains(runId)) {");
+  ok(/WorkflowStepState\.CANCELED, exitCode, output, "canceled"/.test(cancelWrap),
+    "取消分支把这一步标 CANCELED 再收尾（不是标失败）");
+  ok(/run = run\.copy\(\s*state = WorkflowRunState\.CANCELED/.test(cancelWrap),
+    "标记前先把内存状态置 CANCELED（markStep 的 persist 会整份覆盖磁盘状态）");
+  // cancel() 把取消理由写在**磁盘**上，而内存里的 run 还是开跑时的快照；不收回来就会被
+  // 上面那次 persist 抹成空串（界面上「取消理由」凭空消失）。
+  ok(/storedReason\.ifBlank \{ "canceled" \}/.test(cancelWrap),
+    "取消理由从盘上取回（内存快照里的 cancelReason 是空的）");
+  // 同一个切片内比位置：cancelWrap 截到 step_failed 之前，所以「切片里有取消分支」
+  // 本身就等于「取消判断在 step_failed 之前」—— 跨切片比下标是两个坐标空间，会误判。
+  ok(wrapAt > 0, "步骤收尾优先判取消（判断在 step_failed 之前，先 return）");
+  const failAt = SRC.engine.indexOf("private fun failRun(ctx: Context, runId: String, reason: String) {");
+  ok(SRC.engine.slice(failAt, failAt + 600).indexOf("cancelRequested.contains(runId)") > 0,
+    "failRun 首查取消标志（落盘与杀进程之间的窗口里不许判失败）");
+  // 必须在**同一个函数里**、且紧挨着那次赋值：用 lastIndexOf 去全文件找会命中 failRun
+  // 里那个守卫（它也在 SUCCEEDED 之前），于是这条断言对「删掉成功路径的守卫」完全不敏感。
+  // 切片锚在 branch_not_taken 之后 —— 那是 execute 里最后一次标记，成功收尾紧随其后。
+  const okAt2 = SRC.engine.indexOf("state = WorkflowRunState.SUCCEEDED");
+  const tailFrom = SRC.engine.indexOf("branch_not_taken");
+  const successGuard = okAt2 > tailFrom && tailFrom > 0 ? SRC.engine.slice(tailFrom, okAt2) : "";
+  ok(/if \(cancelRequested\.contains\(runId\)\) \{/.test(successGuard),
+    "成功收尾前再判一次取消（persist 会整份覆盖磁盘状态）");
+  ok(/cancelRequested\.remove\(runId\)/.test(SRC.engine), "运行结束时清掉取消标志（长生命周期集合不泄漏）");
+  // 取消路径上的每一次落盘都不许把调用方填的理由抹掉：cancel() 写的是用户/CLI 给的原文，
+  // 而引擎内部传的是兜底串 "canceled"。无条件覆盖 = 界面上「取消理由」凭空变成一个词。
+  ok(/cancelReason = run\.cancelReason\.ifBlank \{ reason\.ifBlank \{ "canceled" \} \}/.test(SRC.engine),
+    "finishCanceled 保留盘上已有的取消理由（不被内部兜底串覆盖）");
+  ok(/!currentCoroutineContext\(\)\.isActive \|\| cancelRequested\.contains\(runId\)/.test(SRC.engine),
+    "主循环同时看协程取消与显式取消请求（只看向量会漏掉一段）");
+}
+
 console.log("\u2500 #9 容器侧插件：降级 + 说明文档 + 版本号独立");
 {
   const s = SRC.mjs;

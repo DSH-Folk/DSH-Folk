@@ -1135,8 +1135,11 @@ private fun DshPluginList(
  * 与插件 / 用户脚本两页最大的不同：扩展不是容器里的东西，它会被加载进**本进程**、与宿主同权。
  * 所以这一页的重点不是「装了哪些」，而是「哪几个开着、怎么把它们关掉」：
  *  - 安全模式横幅固定在最上面、不随列表滚动 —— 熔断之后它就是唯一的出口；
- *  - 开关一关就立刻 unload，不是等下次启动（否则开关写着「未启用」而扩展的行为还在）；
- *  - 移除沿用插件页那套两段式确认（第一下变红，第二下才真的删目录）。
+ *  - 启停统一「重启后生效」：开关只写盘，**不**在运行期 unload（否则接管外壳的扩展
+ *    会被半路扯掉，用户正看着的界面当场撕裂）；是否弹重启提示由
+ *    [ExtensionEngine.toggleNeedsRestart] 判 —— 唯一基准是启动快照；
+ *  - 移除沿用插件页那套两段式确认（第一下变红，第二下才真的删目录），且**必须**当场 unload
+ *    （文件马上要删，留着实例跑更糟），只有卸掉「本次会话已加载」的扩展才提示重启。
  */
 @Composable
 private fun ExtensionsPane(
@@ -1330,6 +1333,18 @@ private fun ExtensionsPane(
                                 trustRecord = record
                             } else {
                                 ExtensionRegistry.setEnabled(appCtx, record.id, false)
+                                // 停用要不要弹「需要重启」，唯一基准是启动快照
+                                // （见 ExtensionEngine.toggleNeedsRestart）：
+                                //  - 启动时加载过 → 它**此刻还在内存里跑着**，重启才会真的停掉，
+                                //    必须提示。不提示等于告诉用户"已经关掉了"，而它其实一直活着。
+                                //  - 启动时没加载过（本次会话刚装、还没重启加载）→ 重启前后一模一样，
+                                //    不提示，并且撤掉那条「待重启」标记：否则卡片会永远挂着一个
+                                //    永远不兑现的提示，用户照着重启一次什么都不会变。
+                                if (ExtensionEngine.toggleNeedsRestart(record.id, false)) {
+                                    onRequestRestart(record.manifest.name)
+                                } else {
+                                    ExtensionEngine.clearSessionMutated(record.id)
+                                }
                                 // **不立即 unload**，只写盘 + 标「待重启」。
                                 //
                                 // 原来这里会马上 ExtensionEngine.unload：好处是开关与内存状态
@@ -1361,10 +1376,23 @@ private fun ExtensionsPane(
                                 // 让用户把"界面变了"和"需要重启"关联起来。
                                 pendingUninstall = null
                                 val appCtx = context.applicationContext
+                                // 必须在 unload **之前**问：unload 会把它从内存里摘掉，
+                                // 之后再问就永远是"没加载过"（见 ExtensionEngine.wasLoadedInSession）。
+                                val wasLoaded = ExtensionEngine.wasLoadedInSession(record.id)
                                 ExtensionEngine.unload(appCtx, record.id)
                                 ExtensionRegistry.remove(appCtx, record.id)
-                                ExtensionEngine.markSessionMutated(record.id)
-                                onRequestRestart(record.manifest.name)
+                                if (wasLoaded) {
+                                    // 卸掉的是本次会话真的加载过的扩展：它的代码刚刚被从内存里
+                                    // 抽走（界面可能当场变样），必须提示重启，让用户把两件事关联起来。
+                                    ExtensionEngine.markSessionMutated(record.id)
+                                    onRequestRestart(record.manifest.name)
+                                } else {
+                                    // 本来就未加载（启动时没加载 / 本次会话刚装还没重启过）：
+                                    // 内存里没有它、磁盘上也没有它了，重启不改变任何东西 ——
+                                    // 不提示，并把可能存在的会话标记撤掉（否则那条「待重启」
+                                    // 会一直挂在一条已经不存在的记录上）。
+                                    ExtensionEngine.clearSessionMutated(record.id)
+                                }
                                 refreshTick++
                             } else {
                                 // 第一下：只进入确认态，什么都不删
@@ -1435,7 +1463,14 @@ private fun ExtensionsPane(
                     // 启用后要重启才真正加载（运行期不做热加载，理由见 onToggle）。
                     // 用弹窗而不是 Snackbar：Snackbar 几秒就消失，用户很可能正好没看到，
                     // 然后以为"启用了但没反应"。弹窗必须给一个明确的「现在重启 / 稍后」。
-                    onRequestRestart(rec.manifest.name)
+                    //
+                    // 但只在「重启真的会改变它的运行状态」时才弹：判据是启动快照
+                    // （ExtensionEngine.toggleNeedsRestart）。**关了再开**是最容易被误弹的一条 ——
+                    // 停用后又打开 = 状态回到启动时的原样，它从启动起就没停过；
+                    // 这时弹窗会逼用户为一个什么都没变的操作重启一次。
+                    if (ExtensionEngine.toggleNeedsRestart(rec.id, true)) {
+                        onRequestRestart(rec.manifest.name)
+                    }
                 }) {
                     Text(stringResource(CoreR.string.dsh_ext_trust_accept))
                 }

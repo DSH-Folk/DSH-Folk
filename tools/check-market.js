@@ -12,7 +12,9 @@
  * - 响应有两种外壳：`{"query":[…]}` 与翻过 2000 条窗口时的**裸 `[]`**；
  * - 字段名**不是** `author` / `installs` / `code_url_ssl`（这三个都是"想当然"），而是
  *   `users[0].name` / `total_installs` / `code_url`；
- * - locale 走 URL **路径**，写错整页 406。
+ * - locale 走 URL **路径**，写错整页 406；
+ * - 热门（`sort=total_installs`）**不能带空的 `q=`**：`?q=&sort=…` 实测 **HTTP 400**，
+ *   把 `q` **整个省略**才是 200（#17：直接打开市场热门列表必然失败）。
  *
  * 另外两条是安全/可用性判据：安装地址必须是 **https + greasyfork 的域**（`code_url`
  * 来自网络响应，被换掉就等于把任意 URL 拉进来）；正文必须含 `==UserScript==`（服务端
@@ -33,6 +35,84 @@ const MARKET = read("app/src/main/java/me/bmax/apatch/dsh/ScriptMarket.kt");
 const SOURCE_CAT = read("app/src/main/java/me/bmax/apatch/dsh/userscripts/ScriptCatSource.kt");
 const SOURCE_GF = read("app/src/main/java/me/bmax/apatch/dsh/userscripts/GreasyForkSource.kt");
 const ALL_SOURCES = MARKET + "\n" + SOURCE_CAT + "\n" + SOURCE_GF;
+
+/**
+ * 抹掉 Kotlin 注释，只留代码。
+ *
+ * 断言必须落在**代码**上。热门那段的 KDoc 里专门写着「曾经写成 `?q=&sort=…`，实测 400」
+ * 作为反例 —— 不抹注释的话，「热门不该带 q」这条反向断言会被自己的文档判红。
+ *
+ * 必须是逐字符扫描，**不能用正则**：URL 字面量里的 `https://…?q=` 含双斜杠，
+ * 而"行注释正则"会把双斜杠之后整行当注释抹掉，正好把要检的 `q=` 一起吃掉 ——
+ * 于是「ScriptMarket.popular 里自己拼了一份带 q= 的 URL」这个真实复发形态会**假绿**
+ * （已用变异测试确认过）。字符串字面量里的双斜杠不是注释。
+ */
+function codeOf(src) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  let block = 0; // 块注释嵌套深度（Kotlin 允许嵌套）
+  while (i < n) {
+    const c = src[i];
+    const c2 = src[i + 1];
+    if (block > 0) {
+      if (c === "/" && c2 === "*") { block++; i += 2; continue; }
+      if (c === "*" && c2 === "/") { block--; i += 2; continue; }
+      out += c === "\n" ? "\n" : " ";
+      i++;
+      continue;
+    }
+    if (c === "/" && c2 === "/") {
+      while (i < n && src[i] !== "\n") { out += " "; i++; }
+      continue;
+    }
+    if (c === "/" && c2 === "*") { block++; out += "  "; i += 2; continue; }
+    // 字符串字面量整段保留（含转义）；里面出现的 // 与 /* 都不是注释
+    if (c === '"' || c === "'") {
+      const q = c;
+      out += c;
+      i++;
+      while (i < n) {
+        if (src[i] === "\\") { out += src[i] + (src[i + 1] || ""); i += 2; continue; }
+        out += src[i];
+        if (src[i] === q) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+// GreasyFork 的两条路径要**分开**断言。
+//
+// 这是 #17 的根因：原来只有一条整文件正则 `scripts\.json\?q=`，它被 searchUrl 满足，
+// 于是 popularUrl 里那个空 `q=` 一路绿着上线 —— 而真机上热门列表直接 400。
+// 按函数名切一刀，让"搜索带 q / 热门不带 q"各自落在自己的函数体上。
+//
+// 切不出来就当场抛（带着"该改哪个标记"的信息），而不是让后面的 `.split` 抛
+// "Cannot read properties of undefined" —— 那种报错会让人去查断言逻辑，
+// 而真正的原因只是有人重命名了函数。宁可吵，不可静默。
+function slice(src, from, to, what) {
+  const a = src.indexOf(from);
+  const b = a < 0 ? -1 : src.indexOf(to, a + from.length);
+  if (a < 0 || b < 0) {
+    throw new Error(
+      "[check-market] 切不出「" + what + "」：在源码里找不到 " +
+      JSON.stringify(a < 0 ? from : to) +
+      "。函数改名/挪走之后要同步更新这里的切片标记，否则热门那几条断言会失去落点。",
+    );
+  }
+  return codeOf(src.slice(a + from.length, b));
+}
+const GF_SEARCH_CODE = slice(SOURCE_GF, "override fun searchUrl(", "fun popularUrl(", "GreasyFork.searchUrl");
+const GF_POPULAR_CODE = slice(SOURCE_GF, "fun popularUrl(", "override fun parse(", "GreasyFork.popularUrl");
+// ScriptMarket.popular() 的分支：ScriptCat 走自己的 search，GreasyFork 走 popularUrl。
+// 两条路径都要覆盖到 —— 只在 GreasyForkSource 里修、ScriptMarket 那边复制一份旧 URL 的话，
+// 用户看到的仍然是 400。
+const MK_POPULAR_CODE = slice(MARKET, "fun popular(", "CODE_URL_RE", "ScriptMarket.popular");
 const SCREEN = fs.readFileSync(
   require("path").join(ROOT, "app/src/main/java/me/bmax/apatch/ui/screen/ScriptMarketScreen.kt"),
   "utf8",
@@ -56,10 +136,35 @@ console.log("\n── 端点与外壳 ──");
     "不再出现 greasyfork.org 的 API 基址（安装地址来自响应的 code_url）");
   // q 与 per_page 是 GreasyFork 的参数；ScriptCat 用 keyword 与 pageSize。
   // 两个都要在，因为它们是两个来源各自的正确写法 —— 只留一个说明另一个写错了。
-  ok(/scripts\.json\?q=/.test(SOURCE_GF) && /per_page=/.test(SOURCE_GF),
+  //
+  // 断言落在 searchUrl 的**函数体**上（GF_SEARCH_CODE），不再是整个文件：
+  // 整文件正则会被 popularUrl 里任何一个 `q=` 满足，那正是 #17 漏网的方式。
+  ok(/scripts\.json\?q=/.test(GF_SEARCH_CODE) && /per_page=/.test(GF_SEARCH_CODE),
     "GreasyFork 搜索带 q 与 per_page（默认 100/上限 200，我们只要一页）");
   ok(/keyword=/.test(SOURCE_CAT) && /pageSize=/.test(SOURCE_CAT),
     "ScriptCat 搜索带 keyword 与 pageSize（实测参数名，写错会被当成浏览）");
+
+  // ── #17：热门不能带空的 q= ──────────────────────────────────────────
+  //
+  // 这是本轮修的那个线上故障：`?q=&sort=total_installs&…` 实测 **HTTP 400**，而
+  // `?sort=total_installs&…`（**省略** q）返回 200，且与 `q=*` 的结果逐条相同。
+  // 于是"从「脚本市场」按钮直接进来"这条最常走的路 —— 首屏就是热门 —— 必然失败。
+  ok(!/[?&]q=/.test(GF_POPULAR_CODE),
+    "GreasyFork 热门不带 q=（空 q= 实测 400，是整个 #17 的根因）");
+  ok(/scripts\.json\?sort=total_installs/.test(GF_POPULAR_CODE) && /per_page=/.test(GF_POPULAR_CODE),
+    "GreasyFork 热门 = scripts.json?sort=total_installs + page + per_page（排序参数紧跟 ?）");
+  // 排序参数丢了的话，接口照样 200，但返回的是"最近更新"而不是"安装量"——
+  // 首页会变成一堆刚发布、没人验证过的脚本，而且没有任何报错提示。
+  ok(/sort=total_installs/.test(GF_POPULAR_CODE) && /page=/.test(GF_POPULAR_CODE),
+    "热门仍带 sort=total_installs 与 page（丢 sort 会静默退化成「最近更新」）");
+  // 两条路径都要修到：ScriptMarket.popular() 在 GreasyFork 源上转发到 popularUrl，
+  // 若那边自己复制了一份旧 URL 串，只改 GreasyForkSource 是不够的。
+  ok(/GreasyForkSource\.popularUrl\(/.test(MK_POPULAR_CODE),
+    "ScriptMarket.popular() 的 GreasyFork 分支走 popularUrl（不自己拼 URL）");
+  ok(!/[?&]q=/.test(MK_POPULAR_CODE),
+    "ScriptMarket.popular() 里也没有裸的空 q=（否则复制一份旧 URL 就绕过了上面的修复）");
+  ok(/ScriptCatSource\.id/.test(MK_POPULAR_CODE) && /searchFrom\(ctx, ScriptCatSource/.test(MK_POPULAR_CODE),
+    "ScriptCat 源仍走它自己的 search（它用 keyword，没有 total_installs 排序）");
   // PER_PAGE 已放宽为 public（:app 的界面要读它，跨模块 internal 不可见）。
   ok(/const val PER_PAGE = 20/.test(MARKET) && /ScriptMarket\.PER_PAGE/.test(SCREEN),
     "页大小是一个常量，界面判断「还有下一页」用的是同一个（两处写死必然写歪）");

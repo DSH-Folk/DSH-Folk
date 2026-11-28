@@ -140,11 +140,22 @@ object ScriptMarket {
     }
 
     /**
-     * 热门一页（「精选」的脚本侧来源）：同一个 `scripts.json` 外壳，加 `sort=total_installs`
-     * 要「按安装量排」。q 留空是有意的 —— 服务端把它当 `term:"*"`（看返回的 `term` 字段）。
+     * 热门一页（「精选」的脚本侧来源）：按安装量排。
      *
-     * 实测（2026-10）返回 200、`order.total_installs = desc`，结果形状与搜索**完全一样**，
-     * 所以直接走 [parseHits]：热门与搜索共用一份解析，不会各自漂。
+     * ## 曾经错在这里（#17）
+     *
+     * 旧注释写着「q 留空是有意的 —— 服务端把它当 `term:"*"`」，代码发的是
+     * `?q=&sort=total_installs`。**空 `q=` 实测直接 HTTP 400**（2026-11 复测），
+     * 于是"从脚本市场按钮直接进来"这条最常走的路必定失败 —— 热门列表永远是空的。
+     *
+     * 正确形状是**省略** q：`?sort=total_installs&page=…&per_page=…`。
+     * 详见 [GreasyForkSource.popularUrl] 的实测对照表。
+     *
+     * ## 两条分支
+     *
+     * 热门固定走 GreasyFork：只有它的接口有 total_installs 排序。
+     * ScriptCat 的等价物是 `sort=total_download`，但那已经在它的 searchUrl 里当默认排序 ——
+     * 空查询就是"按安装量浏览"，所以当前源是 ScriptCat 时热门直接走它的 search。
      */
     fun popular(ctx: Context, page: Int): List<Hit> =
         // 热门固定走 GreasyFork：只有它的接口有 total_installs 排序。

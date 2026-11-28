@@ -16,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import me.bmax.apatch.dsh.workflow.WorkflowCompute
 import me.bmax.apatch.dsh.workflow.WorkflowGrants
 import me.bmax.apatch.dsh.workflow.WorkflowStore
@@ -84,12 +85,48 @@ object WorkflowEngine {
      */
     private const val MAX_STEP_OUTPUT_CHARS = 100_000
 
+    /**
+     * 退出码哨兵的前缀（#12a）。命令末尾由 [RC_SENTINEL_SCRIPT] 打一行
+     * `__DSH_RC__=<code>`，读流时把它挑出来当退出码、并从输出里剥掉。
+     *
+     * 为什么不只靠 `Process.exitValue()`：容器命令经 proot/proroot 起，「stdout 读到 EOF」
+     * 与「进程被回收」之间有窗口，这期间 exitValue() 抛 IllegalThreadStateException，
+     * 旧代码的 getOrDefault(-1) 就把它读成 -1 —— 命令明明成功也报 exit_-1（74% 误报）。
+     * 哨兵是命令自己打到流里的，只要它执行到最后一行就必然在输出中，不受回收时机影响。
+     */
+    private const val RC_SENTINEL_PREFIX = "__DSH_RC__="
+
+    /**
+     * 追加到每条 shell/dsh 命令末尾的哨兵脚本。
+     *
+     * 用 `;` 而不是 `&&`：命令失败时也要拿到它自己的退出码（`&&` 会整段跳过）。
+     * 前置一个换行：命令以 `#` 注释结尾时不会把哨兵吃进注释里。
+     */
+    private const val RC_SENTINEL_SCRIPT =
+        "\n__RC=\$?; printf \"\\n" + RC_SENTINEL_PREFIX + "%d\\n\" \"\$__RC\""
+
+    /** 排空管道后等进程真正退出的上限（#12a）。超时则强杀，退出码回落到哨兵。 */
+    private const val RC_WAIT_MS = 5_000L
+
     /** 每次状态推进 +1：界面拿它当刷新信号，不必轮询磁盘。 */
     private val mutableTick = MutableStateFlow(0)
     val tick: StateFlow<Int> = mutableTick.asStateFlow()
 
     /** 每个运行当前正在执行的进程（用户取消时要 `destroyForcibly` 掉它）。 */
     private val currentProcess = ConcurrentHashMap<String, Process>()
+
+    /**
+     * 已经被**用户请求取消**的运行（#12c）。
+     *
+     * 用「集合 + runId」而不是每个运行一个 AtomicBoolean：取消只发生一次、只由一个调用方写入，
+     * 需要的是「置位后所有线程立刻可见」，而不是读-改-写。newKeySet 的 add/contains 就是
+     * 并发安全的，也不必为每个运行 new 一个对象再想办法同步地取到它。
+     *
+     * 为什么它必须存在（而不是只看协程 isActive）：杀进程会让读流线程**立刻**拿到 EOF，
+     * 节点收尾分支几乎同时开始跑；协程取消要等到下一个挂起点才生效，那之前 `isActive` 还是 true。
+     * 于是收尾读到的是「被 SIGKILL 的进程留下 exit=137」，把一次取消记成 `step_failed:<id>`。
+     */
+    private val cancelRequested = ConcurrentHashMap.newKeySet<String>()
 
     fun isActive(runId: String): Boolean = jobs[runId]?.isActive == true
 
@@ -148,6 +185,9 @@ object WorkflowEngine {
             } finally {
                 jobs.remove(runId)
                 currentProcess.remove(runId)
+                // 取消标志必须跟着运行一起消失：runId 不复用，但集合是长生命周期的
+                // （一个进程里跑很多次工作流），不清理就是一处只增不减的泄漏。
+                cancelRequested.remove(runId)
                 mutableActive.value = mutableActive.value - runId
                 WorkflowGrants.revoke(runId)
                 mutableTick.value++
@@ -167,6 +207,12 @@ object WorkflowEngine {
      */
     fun cancel(ctx: Context, runId: String, reason: String): Boolean {
         val job = jobs[runId] ?: return false
+        // **先置位，再杀进程**（顺序不能反）。
+        //
+        // 杀进程会让节点里的读流线程立刻收到 EOF 并往下走收尾分支；如果置位在 destroyForcibly
+        // 之后，中间这段时间收尾分支看到的还是「没人在取消」，于是把被杀的进程读成
+        // `exit_137` 并把整次运行判成 failed —— 用户点了取消，结果里写着失败。
+        cancelRequested.add(runId)
         currentProcess.remove(runId)?.let { p -> runCatching { p.destroyForcibly() } }
         runCatching {
             WorkflowStore.loadRun(ctx, runId)?.takeIf { it.running }?.let { run ->
@@ -246,7 +292,10 @@ object WorkflowEngine {
         var current: String? = entry.id
         var guard = 0
         while (current != null) {
-            if (!currentCoroutineContext().isActive) {
+            // 取消判据两条并看：协程被取消（挂起点上立刻生效）与用户显式请求取消
+            // （cancelRequested 在杀进程**之前**置位，见 [cancel]）。只看前者会漏掉
+            // 「刚杀完进程、协程还没跑到挂起点」的那一小段，那一段里下一步会被照常执行。
+            if (!currentCoroutineContext().isActive || cancelRequested.contains(runId)) {
                 finishCanceled(ctx, runId, "canceled")
                 return
             }
@@ -439,12 +488,38 @@ object WorkflowEngine {
                                     // 整份输出攒在内存里（外部审计 P2-1b）。超限的行只计数。
                                     var kept = 0
                                     var dropped = 0
-                                    val proc = SeamRegistry.runtime().exec(cmd)
+                                    // #12a：命令末尾注入退出码哨兵，把退出码写进**输出流**里。
+                                    //
+                                    // 为什么光靠 exitValue() 不够：容器命令经 proot/proroot 起，
+                                    // 「stdout 读到 EOF」与「进程被回收」不是同一时刻 —— 中间这段时间
+                                    // exitValue() 抛 IllegalThreadStateException，旧代码的
+                                    // getOrDefault(-1) 就把它读成 -1，于是命令明明成功也报 exit_-1。
+                                    // 哨兵是命令自己打出来的，只要它跑到最后一行就一定在输出里。
+                                    val wrapped = cmd + RC_SENTINEL_SCRIPT
+                                    val proc = SeamRegistry.runtime().exec(wrapped)
                                     currentProcess[runId] = proc
+                                    // 哨兵行解析出来的退出码（读线程写、收尾分支读，故用数组包一层做可见性）。
+                                    val sentinelRc = IntArray(1) { Int.MIN_VALUE }
                                     val reader = Thread {
                                         runCatching {
                                             proc.inputStream.bufferedReader().use { r ->
                                                 r.lineSequence().forEach { line ->
+                                                    // 哨兵行**不进输出**：它是宿主自己注入的，
+                                                    // 留在 outputTail 里会污染下游 extract / 判断节点。
+                                                    //
+                                                    // 只剥「前缀 + 可解析的整数」那种行：命令自己的输出里
+                                                    // 恰好出现同名前缀（打日志、回显脚本）时，不该被当哨兵吃掉。
+                                                    // 注入的哨兵永远在最后一行，所以后者覆盖前者是对的。
+                                                    val trimmed = line.trim()
+                                                    val rc = if (trimmed.startsWith(RC_SENTINEL_PREFIX)) {
+                                                        trimmed.removePrefix(RC_SENTINEL_PREFIX).trim().toIntOrNull()
+                                                    } else {
+                                                        null
+                                                    }
+                                                    if (rc != null) {
+                                                        synchronized(sentinelRc) { sentinelRc[0] = rc }
+                                                        return@forEach
+                                                    }
                                                     synchronized(sb) {
                                                         if (kept < MAX_STEP_OUTPUT_CHARS) {
                                                             sb.appendLine(line)
@@ -471,8 +546,30 @@ object WorkflowEngine {
                                         state = WorkflowStepState.TIMEOUT
                                         reason = "timeout"
                                     } else {
-                                        val code = runCatching { proc.exitValue() }.getOrDefault(-1)
+                                        // #12a：**先排空管道，再取退出码**。
+                                        //
+                                        // 读线程退出只说明流到了 EOF，不代表进程已被回收；直接
+                                        // exitValue() 在这个窗口里抛 IllegalThreadStateException，
+                                        // 旧写法 getOrDefault(-1) 就把它当真实退出码（-1 误报）。
+                                        // 这里显式 waitFor，拿到的是「进程确实退出」之后的真值。
+                                        val reaped = runCatching {
+                                            proc.waitFor(RC_WAIT_MS, TimeUnit.MILLISECONDS)
+                                        }.getOrDefault(false)
+                                        if (!reaped) runCatching { proc.destroyForcibly() }
+                                        // 兜底链：真实退出码 → 命令自报的哨兵 → -1（连哨兵都没有，
+                                        // 说明命令根本没跑到最后一行，比如 exec 抛错或被拦下）。
+                                        val real = runCatching { proc.exitValue() }.getOrNull()
+                                        val sentinel = synchronized(sentinelRc) {
+                                            sentinelRc[0].takeIf { it != Int.MIN_VALUE }
+                                        }
+                                        val code = real ?: sentinel ?: -1
                                         exitCode = code
+                                        // 哨兵与真实退出码不一致时以真实为准，但记一条日志：
+                                        // 两者不一致说明中间有东西改写了退出状态（proot 包装、
+                                        // 扩展拦截），是值得查的信号，不该被静默吞掉。
+                                        if (real != null && sentinel != null && real != sentinel) {
+                                            log("[${node.id}] 退出码不一致：waitFor=$real 哨兵=$sentinel（按 waitFor）")
+                                        }
                                         if (code == 0) {
                                             state = WorkflowStepState.OK
                                         } else {
@@ -492,6 +589,31 @@ object WorkflowEngine {
                             (exitCode?.let { " exit=$it" } ?: "") +
                             " (${System.currentTimeMillis() - startedAtMs}ms)"
                     )
+                    // #12c：取消的判定**优先于**一切步骤结果。
+                    //
+                    // 用户点了取消 → 我们杀掉进程 → 命令的收尾读到被 SIGKILL 留下的 137 →
+                    // 走到这里时 state 是 FAILED。旧代码于是把这次运行记成
+                    // `step_failed:<id>`，界面上「我点了取消」变成「它失败了」。
+                    // 判据用 cancelRequested 而不是协程 isActive：协程取消要等下一个挂起点，
+                    // 而这段代码是同步跑的，那之前 isActive 仍然是 true。
+                    if (cancelRequested.contains(runId)) {
+                        // 先把内存里的运行状态也置成 CANCELED 再 markStep：markStep 内部会
+                        // persist()，而 persist 是**整份覆盖**写盘 —— 内存里还写着 RUNNING 的话，
+                        // 这一步会把 cancel() 刚落好的 CANCELED 冲回 running。
+                        //
+                        // cancelReason 同样要从盘上那一份取回来：cancel() 是把理由写进**磁盘**的，
+                        // 而内存里的 run 还是开跑时那份快照（cancelReason 为空）。不取回来，
+                        // 这次覆盖会把用户填的取消理由抹成空串。
+                        val storedReason = runCatching { WorkflowStore.loadRun(ctx, runId)?.cancelReason }
+                            .getOrNull().orEmpty()
+                        run = run.copy(
+                            state = WorkflowRunState.CANCELED,
+                            cancelReason = storedReason.ifBlank { "canceled" },
+                        )
+                        markStep(node.id, WorkflowStepState.CANCELED, exitCode, output, "canceled")
+                        finishCanceled(ctx, runId, "canceled")
+                        return
+                    }
                     var failed = state == WorkflowStepState.FAILED || state == WorkflowStepState.TIMEOUT
                     if (failed && node.onError == WorkflowOnError.STOP) {
                         markStep(node.id, state, exitCode, output, reason)
@@ -600,6 +722,12 @@ object WorkflowEngine {
             }
         }
 
+        // 收尾前再看一次取消：这一步没有挂起点，协程取消来不及生效，而下面 persist()
+        // 会整份覆盖磁盘上的状态 —— 取消若恰好落在这几行之间，会被改写成「成功」。
+        if (cancelRequested.contains(runId)) {
+            finishCanceled(ctx, runId, "canceled")
+            return
+        }
         run = run.copy(
             state = WorkflowRunState.SUCCEEDED,
             endedAtMs = System.currentTimeMillis(),
@@ -791,6 +919,16 @@ object WorkflowEngine {
     }
 
     private fun failRun(ctx: Context, runId: String, reason: String) {
+        // #12c：已经请求取消的运行不许被判失败。
+        //
+        // 正常路径上 [cancel] 会先把 CANCELED 落盘（那时上面的 terminal 判断就够了），
+        // 但它落盘与杀进程之间仍有窗口：这段里节点收尾可能先走到某个 failRun
+        // （onError=STOP 的步骤失败、超时……）。不看这个标志的话，一次取消会变成
+        // `step_failed:<id>` —— 用户看到的结论和他做的动作对不上。
+        if (cancelRequested.contains(runId)) {
+            finishCanceled(ctx, runId, "canceled")
+            return
+        }
         val run = WorkflowStore.loadRun(ctx, runId) ?: return
         if (run.state.terminal) return
         WorkflowStore.appendLog(ctx, runId, "[run] failed: $reason")
@@ -814,7 +952,10 @@ object WorkflowEngine {
             run.copy(
                 state = WorkflowRunState.CANCELED,
                 endedAtMs = System.currentTimeMillis(),
-                cancelReason = reason,
+                // 盘上已有的取消理由优先：那一份来自调用方（用户填的、CLI 的 --reason），
+                // 而这里的 reason 只是内部兜底串（多半就是 "canceled"）。无条件覆盖它，
+                // 等于把用户填的理由抹成一个词 —— 而这次覆盖恰恰发生在取消路径上。
+                cancelReason = run.cancelReason.ifBlank { reason.ifBlank { "canceled" } },
             ),
         )
         mutableTick.value++

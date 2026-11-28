@@ -31,11 +31,20 @@ object GreasyForkSource : ScriptSource {
     /**
      * 热门一页：同一个 `scripts.json` 外壳，加 `sort=total_installs`。
      *
-     * q 留空是有意的 —— 服务端把它当 `term:"*"`。实测（2026-10）返回 200、
-     * `order.total_installs = desc`，结果形状与搜索**完全一样**，所以共用一份解析。
+     * **不能带空的 `q=`**。曾经这里写的是 `?q=&sort=total_installs&…`，注释还写着
+     * "q 留空是有意的，服务端把它当 `term:"*"`" —— 那是想当然：实测（2026-11）
+     * 空 `q=` 直接 **HTTP 400**，而**完全省略** `q` 才返回 200。
+     *
+     * 实测对照（zh-CN / page=1 / per_page=20）：
+     *  - `?q=&sort=total_installs`      → 400（这就是"直接打开市场热门列表必然失败"的原因）
+     *  - `?q=*&sort=total_installs`    → 200，但没必要给服务端一个通配符让它去解析
+     *  - `?sort=total_installs`         → 200，与 `q=*` 的 id/安装量序列**逐条相同**
+     *
+     * 所以这里**只发 sort**：省略 q 就是"不限关键词"，语义与原来想要的 `term:"*"` 一致。
+     * 返回仍是 `order.total_installs = desc`，形状与搜索**完全一样**，共用一份解析。
      */
     fun popularUrl(ctx: Context, page: Int): String =
-        "$API/" + ScriptMarket.localePath(ctx) + "/scripts.json?q=&sort=total_installs" +
+        "$API/" + ScriptMarket.localePath(ctx) + "/scripts.json?sort=total_installs" +
             "&page=" + page.coerceAtLeast(1) +
             "&per_page=" + ScriptMarket.PER_PAGE
 

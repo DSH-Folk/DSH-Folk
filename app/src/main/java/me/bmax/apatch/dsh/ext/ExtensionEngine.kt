@@ -58,17 +58,51 @@ object ExtensionEngine {
     }
 
     /**
-     * 某个扩展是否「改了但还没生效」。
+     * 撤掉一次会话内变更标记。
      *
-     * 两种判据：
-     * 1. **启停分叉**：进程启动时它在/不在 [bootLoadedIds] 里，与它现在的 enabled 不一致；
+     * 只有一种场景会用到：会话内装过、但用户随即把它**卸掉 / 停用**了 ——
+     * 那时磁盘上已经没有它（或它已是停用），内存里也没有它，重启不会让任何事发生。
+     * 标记留着，卡片就会永远挂着「待重启」，而用户照着重启一次什么都不会变 ——
+     * 一个永远不兑现的提示比没有提示更糟。
+     */
+    fun clearSessionMutated(id: String) {
+        sessionMutated.remove(id)
+    }
+
+    /**
+     * 启停这一下要不要弹「需要重启」—— **唯一基准是启动快照**。
+     *
+     * `(id in bootLoadedIds) != newEnabled` 读作「重启会不会改变它的运行状态」：
+     *  - 相等 → 重启前后一样，没有任何东西要生效，**不提示**；
+     *  - 不等 → 重启才会真的把它加载 / 卸掉，**提示**。
+     *
+     * 为什么必须只由它决定（真机踩过的两处反转，两个方向都错）：
+     * 1. **停用不弹窗**：启动时加载过、现在停用 —— 它**还在内存里跑着**，
+     *    不提示就等于告诉用户「已经关掉了」，而它其实一直活着。
+     * 2. **关了再开又弹窗**：停用后又打开 = 状态回到启动时的原样，它从启动起
+     *    就没停过 —— 这时弹窗会逼用户为一个什么都没变的操作重启。
+     *    把 [sessionMutatedIds] 掺进这条判据就会在这里误弹（装过的扩展被关掉再打开，
+     *    标记仍在，于是"改了但没生效"永远为真）。
+     *
+     * 所以：装/更/卸的标记**不参与**这个判定，它只影响卡片上的「待重启」标签
+     * （见 [needsRestart]）—— 两件事的判据分开，才不会互相污染。
+     */
+    fun toggleNeedsRestart(id: String, newEnabled: Boolean): Boolean =
+        (id in bootLoadedIds) != newEnabled
+
+    /**
+     * 某个扩展是否「改了但还没生效」（卡片「待重启」标签的判据）。
+     *
+     * 两项取或，没有第三项：
+     * 1. **启停分叉**：[toggleNeedsRestart] —— 进程启动时的加载状态与现在落盘的 enabled 不一致；
      * 2. **装/更/卸**：本次会话动过它的文件。
      *
-     * 用户来回切回原状态时第 1 条会自动消解（这正是我们想要的：改回原样就等于没改）；
-     * 第 2 条不会消解 —— 装过就是装过，必须重启才能让新代码跑起来。
+     * 第 1 项在用户来回切回原状态时自动消解（改回原样就等于没改）；
+     * 第 2 项不会自己消解 —— 装过就是装过，必须重启才能让新代码跑起来。
+     * 例外是「装完又卸掉 / 停用」（见 [clearSessionMutated]）：那时调用方会主动撤标记。
      */
     fun needsRestart(id: String, enabled: Boolean): Boolean =
-        (id in bootLoadedIds) != enabled || id in sessionMutated
+        toggleNeedsRestart(id, enabled) || id in sessionMutated
 
     /**
      * 启动时加载所有「已启用且没被熔断」的扩展。
@@ -179,6 +213,16 @@ object ExtensionEngine {
                 ?.let { ExtensionManifest.parse(it)?.declaredCaps }
                 ?: emptyList()
         }.getOrDefault(emptyList())
+
+    /**
+     * 本次进程**真的加载过**它吗（决定卸载要不要提示重启）。
+     *
+     * 必须在 [unload] **之前**调用：unload 会把它从 [loaded] 里摘掉，之后再问就永远是 false。
+     *
+     * 判据是 [bootLoadedIds]（运行期没有热加载，加载只发生在 bootstrap），
+     * 再并上活的 [loadedIds] 兜住将来可能出现的运行期加载。
+     */
+    fun wasLoadedInSession(id: String): Boolean = id in bootLoadedIds || id in loadedIds
 
     /** 卸载单个扩展（停用/移除时先调它，再改注册表）。 */
     fun unload(ctx: Context, id: String) {
