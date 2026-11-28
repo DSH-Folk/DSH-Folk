@@ -23,6 +23,14 @@ import org.junit.Test
  * 这类漂移**不会自己暴露**：文档和样例不会被编译器检查，也没有别的测试读它们。
  * 唯一的防线就是这条：把样例真的喂给校验器，红了就说明有人改了 schema 却没改文档。
  *
+ * ## 为什么需要 org.json 的真实实现
+ *
+ * `WorkflowModels` 的解析全靠 `org.json.JSONObject`，而它是 **Android SDK 内置**的 ——
+ * 在 JVM 单测里只有空桩，所有方法返回 null/0。不补依赖的话，
+ * `definitionFromJson` 一律返回 null，测试报"样例解析失败"，
+ * 而样例本身完全合法。`build.gradle.kts` 里的 `testImplementation(libs.json)`
+ * 就是为此加的：**删了它这条测试会以误导性的方式失败**。
+ *
  * ## 为什么断言在 ext-workflow 而不是 :app
  *
  * 样例字符串在 `:app` 的 `DshRuntimeScripts` 里，而 `:app` 没有 JVM 单测基础设施

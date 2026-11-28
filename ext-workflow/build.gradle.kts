@@ -65,4 +65,10 @@ dependencies {
     // 单测：Batch B 起每个模块都要有真正的测试（熔断、迁移幂等、路径穿越、加密往返、
     // 工作流环检测、能力路由）。整个仓库此前零单测，这是从 0 开始的那一步。
     testImplementation(libs.junit)
+
+    // org.json 是 Android SDK 内置的，JVM 单测里**只有空桩**（方法返回 null/0）。
+    // 而 WorkflowModels 的解析全靠 JSONObject/JSONArray —— 不补真实实现，
+    // 任何走 definitionFromJson 的测试都会拿到 null，看起来像"样例坏了"。
+    // 用 org.json:json 这份官方参考实现（与 Android 的 API 兼容）顶上。
+    testImplementation(libs.json)
 }
