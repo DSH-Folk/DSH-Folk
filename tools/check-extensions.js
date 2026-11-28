@@ -204,22 +204,25 @@ must(/runCatching \{ navController\.graph \}/.test(shellHostImpl),
   "ShellHost.navigate 没有保护 navController.graph 未初始化的情况（会闪退）");
 
 // ── 扩展启停统一「重启后生效」（第二批 ①②）─────────────────────────────
-const engine = read("app/src/main/java/me/bmax/apatch/dsh/ext/ExtensionEngine.kt");
+const engine2 = read("app/src/main/java/me/bmax/apatch/dsh/ext/ExtensionEngine.kt");
 const pluginScreen = read("app/src/main/java/me/bmax/apatch/ui/screen/DshPluginScreen.kt");
 
 // 启动快照：没有它，界面判不出"改了但还没生效"（loadedIds 是活的，永远与 enabled 一致）。
-must(/var bootLoadedIds: Set<String>/.test(engine),
+must(/var bootLoadedIds: Set<String>/.test(engine2),
   "ExtensionEngine 缺 bootLoadedIds：界面无法判断「待重启」");
-must(/fun needsRestart\(id: String, enabled: Boolean\)/.test(engine),
+must(/fun needsRestart\(id: String, enabled: Boolean\)/.test(engine2),
   "ExtensionEngine 缺 needsRestart：待重启判据必须收在引擎里，界面不该自己拼");
-must(/markSessionMutated/.test(engine),
+must(/markSessionMutated/.test(engine2),
   "缺 markSessionMutated：装/更/卸过的扩展要能单独标出来");
 
 // 停用**不能**再立即 unload。
 //
 // 真机教训：接管外壳的扩展（极简启动壳）被停用时，unload 会撤掉它整棵界面注册，
 // 用户正看着的启动屏当场被扯掉 —— 而他只是"想关掉试试"。
-must(!/ExtensionRegistry\.setEnabled\(appCtx, record\.id, false\)\s*\n[^}]*ExtensionEngine\.unload/.test(pluginScreen),
+// 先剥掉行注释再判：注释里**写着**"原来这里会马上 ExtensionEngine.unload"，
+// 不剥的话这条断言永远红 —— 而那正是它要防的那行代码。
+const pluginScreenCode = pluginScreen.replace(/^\s*\/\/.*$/gm, "");
+must(!/setEnabled\(appCtx, record\.id, false\)\s*\n[^}]{0,400}?ExtensionEngine\.unload/.test(pluginScreenCode),
   "停用仍在立即 unload：接管外壳的扩展会被半路扯掉，界面当场撕裂");
 
 // 卸载必须当场 unload（文件马上要删，留着实例跑更糟），但要弹重启提示。
@@ -307,7 +310,7 @@ must(!/DshRuntime\.appendLog\(\s*"[^"]*\[ext/.test(engine + loader),
 must(loader.includes("自检"), "加载失败时没有自检：无法区分「dex 整体被拒」与「只有这个类找不到」");
 must(!engine.includes('[ext] bootstrap 开始'),
   "bootstrap 的例行概况写进了 dsh.log，会淹没真故障");
-must(/安全模式，跳过全部第三方扩展；原因=/.test(engine), "安全模式拦截没有打印原因（用户只会看到「没生效」）");
+must(/安全模式，跳过全部第三方扩展；原因=/.test(engine2), "安全模式拦截没有打印原因（用户只会看到「没生效」）");
 must(/准备加载：dex=/.test(loader), "加载失败时无法从日志判断 dex 是否存在/多大");
 must(/没有实现 DshExtension，实际类型=/.test(loader), "接口类型不匹配时会静默返回 null（典型：扩展自带了一份 :ext-api）");
 must(/已注册外壳/.test(uiReg), "注册外壳没有日志，「注册没成功」与「注册了没渲染」无法区分");
@@ -470,9 +473,9 @@ for (const [stage, file] of Object.entries(STAGES)) {
 }
 
 // 宿主默认实现要注册进总线 —— 不注册的话扩展的"整块替换"对宿主自己不生效
-const engine = read("app/src/main/java/me/bmax/apatch/dsh/ext/ExtensionEngine.kt");
-must(engine.includes("SeamRegistry.install("), "bootstrap 里装了宿主 seam 默认实现");
-must(engine.indexOf("SeamRegistry.install") < engine.indexOf("ExtensionLoader.boot"),
+const engine2 = read("app/src/main/java/me/bmax/apatch/dsh/ext/ExtensionEngine.kt");
+must(engine2.includes("SeamRegistry.install("), "bootstrap 里装了宿主 seam 默认实现");
+must(engine2.indexOf("SeamRegistry.install") < engine2.indexOf("ExtensionLoader.boot"),
   "seam 装在扩展加载**之前**（否则扩展 onLoad 时总线还是空的）");
 
 // 绝不为了迁就反射而宽泛 keep
