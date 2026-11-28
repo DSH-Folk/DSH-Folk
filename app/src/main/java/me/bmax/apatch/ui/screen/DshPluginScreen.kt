@@ -1349,7 +1349,7 @@ private fun ExtensionsPane(
                                 ExtensionEngine.unload(appCtx, record.id)
                                 ExtensionRegistry.remove(appCtx, record.id)
                                 ExtensionEngine.markSessionMutated(record.id)
-                                onRequestRestart(record.name)
+                                onRequestRestart(record.manifest.name)
                                 refreshTick++
                             } else {
                                 // 第一下：只进入确认态，什么都不删
