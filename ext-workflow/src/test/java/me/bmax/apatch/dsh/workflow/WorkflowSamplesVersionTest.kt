@@ -139,7 +139,9 @@ class WorkflowSamplesVersionTest {
     fun `每份样例都通过校验器`() {
         // 允许的能力集取全集：样例是给用户抄的，不该因为「这台设备没开某个能力」而红。
         // 与 WorkflowBridge 的真实调用保持一致（它也是 Cap.entries 全集）。
-        val allCaps = DshNativeBridge.Cap.entries.map { it.id }.toSet()
+        // Cap 定义在 :core-kernel 的 NativeCap.kt（包 me.bmax.apatch.dsh），
+        // 不是 :app 的 DshNativeBridge —— 后者在单测里够不着。
+        val allCaps = me.bmax.apatch.dsh.Cap.entries.map { it.id }.toSet()
         for ((name, json) in readSamples()) {
             val def = definitionFromJson(json) ?: continue
             val result = WorkflowValidator.validate(def, allCaps)
