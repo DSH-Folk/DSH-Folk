@@ -1,5 +1,6 @@
 package me.bmax.apatch.ui.screen
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -21,6 +22,7 @@ import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Download
@@ -34,6 +36,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -112,6 +116,35 @@ fun ScriptMarketScreen(navigator: DestinationsNavigator, initialQuery: String = 
     // 失败后「重试」按上一次那条路重来：true = 热门，false = 搜索。不能复用 popular ——
     // 热门失败时 popular 会被重置成 false，重试就会悄悄变成一次空查询的搜索。
     var retryPopular by remember { mutableStateOf(true) }
+
+    // 当前脚本来源。
+    //
+    // 换源必须让用户能看见并切换：GreasyFork 在国内直连不通，而它曾经是唯一来源，
+    // 于是"市场永远加载失败"。默认给 ScriptCat（国内可直连），GreasyFork 留作备用 ——
+    // 但**不能静默替换**，那会让能连上 GF 的用户以为脚本变少了。
+    var source by remember { mutableStateOf(ScriptMarket.currentSource(context)) }
+    var sourceMenu by remember { mutableStateOf(false) }
+
+    /**
+     * 切换来源。
+     *
+     * 必须**清空已有结果**再重搜：两个站的 id 空间不同，混在一起会让"已安装"标记错位，
+     * 而且用户看到的是"换了源但列表没变"，会以为切换没生效。
+     */
+    fun switchSource(next: ScriptMarket.ScriptSource) {
+        if (next.id == source.id) return
+        ScriptMarket.setSource(context, next.id)
+        source = next
+        hits = emptyList()
+        page = 1
+        full = false
+        searched = false
+        fail = null
+        popular = false
+        // 有查询词就立刻按新源重搜；没有就停在空态等用户输入
+        // （热门是 GreasyFork 特有的排序，换到 ScriptCat 后不该自动触发）。
+        if (marketQuery.isNotBlank()) runSearch(1, reset = true)
+    }
 
     // 一次只发一个请求：手机上的网络本来就慢，并发只会让两边都超时。
     fun runSearch(next: Int, reset: Boolean) {
@@ -291,6 +324,62 @@ fun ScriptMarketScreen(navigator: DestinationsNavigator, initialQuery: String = 
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalItemSpacing = 12.dp,
         ) {
+            // 来源切换条。
+            //
+            // 放在列表最上方而不是塞进顶栏菜单：换源是这个页面最重要的一个"设置"，
+            // 而顶栏已经有搜索框和返回键。用户看到"加载失败"时，第一眼应该就能发现
+            // 这里可以换个来源 —— 藏进二级菜单等于让他以为市场就是坏的。
+            item(span = StaggeredGridItemSpan.FullLine, key = "market-source") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(CoreR.string.dsh_userscripts_market_source),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box {
+                        TextButton(onClick = { sourceMenu = true }) {
+                            Text(source.label)
+                            Icon(
+                                Icons.Outlined.ArrowDropDown,
+                                contentDescription = null,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = sourceMenu,
+                            onDismissRequest = { sourceMenu = false },
+                        ) {
+                            for (src in ScriptMarket.SOURCES) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(src.label)
+                                            if (src.id == source.id) {
+                                                Text(
+                                                    text = stringResource(
+                                                        CoreR.string.dsh_userscripts_market_source_current,
+                                                    ),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        sourceMenu = false
+                                        switchSource(src)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+
             item(span = StaggeredGridItemSpan.FullLine, key = "market-head") {
                 MarketHead(
                     hint = stringResource(CoreR.string.dsh_userscripts_market_hint),

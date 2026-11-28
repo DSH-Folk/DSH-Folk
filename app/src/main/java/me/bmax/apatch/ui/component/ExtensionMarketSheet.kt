@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -306,12 +308,23 @@ fun ExtensionMarketSheet(
                 }
                 else -> {
                     // 整页之后列表直接吃满剩余高度（weight(1f)）：这是 Scaffold 里的
-                    // Column，高度有界，不需要再给 LazyColumn 一个 max ——
+                    // Column，高度有界，不需要再给列表一个 max ——
                     // 那个 520dp 是为「弹层高度是 wrap 的」加的，现在反而是个没必要的限制。
-                    LazyColumn(
+                    // 瀑布流而不是单列：扩展卡片的简介长度差很大（一句话 vs 三四行），
+                    // 单列时短卡片会拖出一大片空白。两列瀑布流让高度自然错落，
+                    // 同样的屏幕能多看到将近一倍条目。
+                    //
+                    // 列数锁死 2（竖屏）/ 3（横屏），不用 Adaptive：Adaptive 会让卡片
+                    // 宽度随可用空间跳变，而瀑布流本来就是"高度不齐"，宽度再变就散了。
+                    val isLandscape =
+                        androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
+                            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                    LazyVerticalStaggeredGrid(
+                        columns = StaggeredGridCells.Fixed(if (isLandscape) 3 else 2),
                         modifier = Modifier.fillMaxWidth().weight(1f),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalItemSpacing = 12.dp,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         items(entries, key = { it.id }) { entry ->
                             MarketRow(

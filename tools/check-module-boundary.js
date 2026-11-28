@@ -66,6 +66,32 @@ function walkKt(dir, acc = []) {
  * 只认顶层声明（顶格）：缩进的 fun/val 是成员，不是模块级符号。
  * 枚举常量、伴生对象成员同理 —— 它们跟着外层类走。
  */
+
+/**
+ * 某模块的源码里是否声明过这个名字（含嵌套位置）。
+ *
+ * 只用于"放行本模块自己用自己的嵌套类型"，不参与"是不是别的模块独有"的判定 ——
+ * 后者仍靠 [collectSymbols] 的顶格符号表，那条不能放宽（放宽会把 :app 的
+ * DshBridgeGuard.Window 收进去，让 Android 框架的 Window 在别处被误判）。
+ */
+const _declCache = new Map();
+function moduleDeclares(mod, sym) {
+  let set = _declCache.get(mod);
+  if (!set) {
+    set = new Set();
+    const dir = MODULES[mod];
+    if (dir) {
+      for (const f of walkKt(dir)) {
+        const src = stripComments(fs.readFileSync(f, "utf8"));
+        for (const m of src.matchAll(
+          /(?:object|class|interface|enum class|typealias) +([A-Za-z_][A-Za-z0-9_]*)/g,
+        )) set.add(m[1]);
+      }
+    }
+    _declCache.set(mod, set);
+  }
+  return set.has(sym);
+}
 function collectSymbols(moduleDirs) {
   const table = new Map(); // sym -> Set<moduleName>
   for (const [mod, dir] of Object.entries(moduleDirs)) {
@@ -87,6 +113,7 @@ function collectSymbols(moduleDirs) {
         if (!table.has(sym)) table.set(sym, new Set());
         table.get(sym).add(mod);
       }
+
     }
   }
   return table;
@@ -176,8 +203,18 @@ for (const [mod, dir] of Object.entries(MODULES)) {
     // 2) 裸用 :app 独有的符号（没 import 但直接用了，或同包）
     for (const [sym, mods] of symbols) {
       if (BUILTIN.has(sym)) continue;
-      if (mods.has(mod)) continue; // 自己模块有
+      if (mods.has(mod)) continue; // 自己模块有（顶层声明）
       if (ownNames.has(sym)) continue; // 本文件自己声明的（含嵌套）
+      // 本模块里**别处**声明的嵌套类型：符号表只收顶格声明，收不到它们。
+      //
+      // 不收的代价是"本模块自己用自己的嵌套类型"会被误判成越界 ——
+      // 实测：ScriptMarket.Hit 是 object 里的 data class，而 :app 的
+      // PermissionHubScreen 也有个 private data class Hit，于是三个文件报越界。
+      //
+      // 不去扩大符号表（那会把 :app 的 DshBridgeGuard.Window 收进来，
+      // 让 core-kernel 里同名的 Android 框架类 Window 被误判 —— 实测踩过），
+      // 而是问一句"本模块的源码里有没有这个名字的声明"，有就放行。
+      if (moduleDeclares(mod, sym)) continue;
       if ([...mods].some((m) => allowed.includes(m))) continue; // 依赖闭包里有
       // 只报告"在 :app 里声明、且不在允许列表"的
       if (!mods.has("app")) continue;

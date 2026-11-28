@@ -342,8 +342,17 @@ private fun StoreGrid(
             }
         }
         else -> {
+            // 横屏 3 列 / 竖屏 2 列。见下面 columns 的注释。
+            val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
+                android.content.res.Configuration.ORIENTATION_LANDSCAPE
             LazyVerticalStaggeredGrid(
-                columns = StaggeredGridCells.Adaptive(minSize = 160.dp),
+                // 锁死列数而不是 Adaptive(160.dp)：
+                //
+                // Adaptive 按可用宽度算列数，于是同一台机器横竖屏会得到 2/3/4 列不等的
+                // 结果，卡片宽度也随之跳变 —— 瀑布流本来就是"高度不齐"，宽度再跟着变，
+                // 整个网格看起来就散了。锁定 2（竖屏）/ 3（横屏）之后，每列宽度稳定，
+                // 高度差才是唯一的视觉变量。
+                columns = StaggeredGridCells.Fixed(if (isLandscape) 3 else 2),
                 state = gridState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),

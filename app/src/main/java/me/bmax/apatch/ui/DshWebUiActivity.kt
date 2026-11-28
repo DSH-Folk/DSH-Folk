@@ -125,6 +125,8 @@ import me.bmax.apatch.dsh.DshEnv
 import me.bmax.apatch.dsh.DshRuntime
 import me.bmax.apatch.dsh.ext.ExtensionHookRegistry
 import me.bmax.apatch.dsh.ext.ExtensionUiRegistry
+import me.bmax.apatch.ui.component.DshNewTabResolver
+import me.bmax.apatch.ui.component.DshNewTabHome
 import me.bmax.apatch.ui.component.ElevationRequestDialogHost
 import me.bmax.apatch.ui.component.WorkflowDialogHosts
 import me.bmax.apatch.ui.component.TwoColumnGrid
@@ -612,6 +614,11 @@ class DshWebUiActivity : AppCompatActivity() {
                 // 页面信息弹窗（点地址栏打开）
                 var showPageInfo by remember { mutableStateOf(false) }
                 // 标签总览弹窗
+    // 当前标签是否停在新标签页主页（尚未导航过）。
+    //
+    // 只在新标签创建时置 true；一旦提交输入或用户自己导航就置 false。
+    // 切标签时不重置 —— 从 A 切到 B 再切回 A，A 如果还停在主页就该继续显示。
+    var showNewTabHome by remember { mutableStateOf(false) }
                 var showTabSwitcher by remember { mutableStateOf(false) }
                 // 当前页标题。存在**标签**里而不是这里：切标签后标题要跟着换，
                 // 用局部状态的话切回来标题就没了（WebView.title 不是可观察的）。
@@ -689,7 +696,16 @@ class DshWebUiActivity : AppCompatActivity() {
                                 },
                                 // 新建标签：真的开一个新 WebView（独立的历史与页面状态）。
                                 onNewTab = {
-                                    val t = tabStore?.newTab(DshRuntime.webUrl())
+                                    // 新标签开 about:blank 并显示主页覆盖层，而不是直接开 dsh 页面。
+                                    //
+                                    // 原来传 DshRuntime.webUrl()：点「新建标签」得到的是**和当前页
+                                    // 一模一样**的 dsh 界面，用户想"开个空白页输入网址"根本做不到。
+                                    val t = tabStore?.newTab("about:blank")
+                                    if (t != null) {
+                                        // 只有真的建出来了才显示主页：达上限时 t 是 null，
+                                        // 那时不该把当前标签也盖上一层主页。
+                                        showNewTabHome = true
+                                    }
                                     if (t == null) {
                                         showToast(
                                             this@DshWebUiActivity,
@@ -1095,6 +1111,29 @@ class DshWebUiActivity : AppCompatActivity() {
                     )
                     } // key(activeTabId)
                     } // Column（顶栏 + WebView）到此结束
+
+                    // 新标签页主页：盖在 WebView 之上。
+                    //
+                    // 为什么用覆盖层而不是换掉 WebView：多标签下每个标签都有自己的 WebView
+                    // 实例（见上面 key(activeTabId) 的说明），把某个标签的 WebView 从组合里
+                    // 摘掉会让它丢状态。主页只是一个"这个标签还没导航过"的视觉态，
+                    // WebView 本身照常留着（about:blank），用户一提交就 loadUrl 过去。
+                    if (showNewTabHome) {
+                        DshNewTabHome(
+                            onSubmit = { input ->
+                                val target = DshNewTabResolver.resolve(input)
+                                val url = when (target) {
+                                    is DshNewTabResolver.Target.Url -> target.url
+                                    is DshNewTabResolver.Target.Search -> target.query
+                                }
+                                if (url.isNotEmpty()) {
+                                    showNewTabHome = false
+                                    tabStore?.active?.webView?.loadUrl(url)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
 
                     // 扩展叠加层：同一 Box 内、WebView 之上。这是 WEBUI_OVERLAY 槽位的第一处真实渲染点。
                     ExtensionWebUiOverlay()

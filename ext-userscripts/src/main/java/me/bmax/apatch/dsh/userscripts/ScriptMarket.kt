@@ -57,6 +57,37 @@ object ScriptMarket {
     private const val TAG = "ScriptMarket"
     private const val API = "https://api.greasyfork.org"
 
+    // ── 多来源 ───────────────────────────────────────────────────────────
+
+    /**
+     * 全部可用来源，**第一个是默认**。
+     *
+     * 顺序就是优先级：ScriptCat 在前是因为 GreasyFork 的 API 在国内直连基本不通，
+     * 默认用它等于让新用户第一次打开市场就失败。GreasyFork 保留为可切换的备用源 ——
+     * 它的脚本数量仍然最多，能连上的用户应该能用。
+     */
+    val SOURCES: List<ScriptSource> = listOf(ScriptCatSource, GreasyForkSource)
+
+    private const val PREF_SOURCE = "script_market_source"
+
+    /** 当前选中的来源（存 prefs；认不出的 id 回落到第一个）。 */
+    fun currentSource(ctx: Context): ScriptSource {
+        val saved = runCatching {
+            ctx.getSharedPreferences(PREF_SOURCE, Context.MODE_PRIVATE)
+                .getString("id", null)
+        }.getOrNull()
+        return SOURCES.firstOrNull { it.id == saved } ?: SOURCES.first()
+    }
+
+    /** 切换来源。只写 prefs，下一次 [search] 生效。 */
+    fun setSource(ctx: Context, sourceId: String) {
+        if (SOURCES.none { it.id == sourceId }) return
+        runCatching {
+            ctx.getSharedPreferences(PREF_SOURCE, Context.MODE_PRIVATE)
+                .edit().putString("id", sourceId).apply()
+        }
+    }
+
     /** 脚本正文的规范地址前缀；[normalizeInstallUrl] 用它把脚本页链接拼成可直接取正文的地址。 */
     private const val UPDATE_BASE = "https://update.greasyfork.org"
 
@@ -99,14 +130,13 @@ object ScriptMarket {
     }
 
     /** 搜索一页（20 条）。[page] 从 1 起。抛 [MarketException] 由界面翻文案。 */
-    fun search(ctx: Context, query: String, page: Int): List<Hit> {
-        val url = URL(
-            "$API/" + localePath(ctx) + "/scripts.json?q=" +
-                URLEncoder.encode(query, "UTF-8") +
-                "&page=" + page.coerceAtLeast(1) +
-                "&per_page=$PER_PAGE",
-        )
-        return parseHits(httpGet(ctx, url))
+    fun search(ctx: Context, query: String, page: Int): List<Hit> =
+        searchFrom(ctx, currentSource(ctx), query, page)
+
+    /** 用指定来源搜索（界面切换来源时直接传，避免"改了 prefs 但这次还用旧的"）。 */
+    fun searchFrom(ctx: Context, source: ScriptSource, query: String, page: Int): List<Hit> {
+        val url = URL(source.searchUrl(ctx, query, page))
+        return source.parse(httpGet(ctx, url))
     }
 
     /**
@@ -116,14 +146,15 @@ object ScriptMarket {
      * 实测（2026-10）返回 200、`order.total_installs = desc`，结果形状与搜索**完全一样**，
      * 所以直接走 [parseHits]：热门与搜索共用一份解析，不会各自漂。
      */
-    fun popular(ctx: Context, page: Int): List<Hit> {
-        val url = URL(
-            "$API/" + localePath(ctx) + "/scripts.json?q=&sort=total_installs" +
-                "&page=" + page.coerceAtLeast(1) +
-                "&per_page=$PER_PAGE",
-        )
-        return parseHits(httpGet(ctx, url))
-    }
+    fun popular(ctx: Context, page: Int): List<Hit> =
+        // 热门固定走 GreasyFork：只有它的接口有 total_installs 排序。
+        // ScriptCat 的等价物是 sort=total_download，但那已经在它的 searchUrl 里当默认排序，
+        // 空查询就是"按安装量浏览"—— 所以当前源是 ScriptCat 时，热门直接用它的 search。
+        if (currentSource(ctx).id == ScriptCatSource.id) {
+            searchFrom(ctx, ScriptCatSource, "", page)
+        } else {
+            GreasyForkSource.parse(httpGet(ctx, URL(GreasyForkSource.popularUrl(ctx, page))))
+        }
 
     /** `https://update.greasyfork.org/scripts/<id>/<name>.user.js`（name 里不含 `/`）。 */
     private val CODE_URL_RE = Regex(
@@ -154,10 +185,19 @@ object ScriptMarket {
     fun normalizeInstallUrl(raw: String): String? {
         val s = raw.trim()
         if (s.isEmpty() || s.any { it.isWhitespace() }) return null
-        // 正文地址：已经是要取的那个东西，原样收
-        if (CODE_URL_RE.matches(s)) return s
-        val id = PAGE_URL_RE.matchEntire(s)?.groupValues?.get(1) ?: return null
-        return "$UPDATE_BASE/scripts/$id/script.user.js"
+        // 先问每个来源"这是不是你的链接"：认领的来源自己归一，认不出返回 null。
+        //
+        // 按 SOURCES 顺序问而不是只看当前源：用户可能贴的是另一个站的链接，
+        // 那种情况仍应能装（链接里已经写清了来源），只是市场列表不显示它。
+        for (source in SOURCES) {
+            if (!source.owns(s)) continue
+            val normalized = source.normalizeInstallUrl(s)
+            // 归一后必须仍是 https 且仍属于该来源，否则当作"认不出" ——
+            // 归一步骤本身不该把一个合法链接变成非法链接。
+            if (normalized.startsWith("https://") && source.owns(normalized)) return normalized
+            return null
+        }
+        return null
     }
 
     /**
@@ -169,10 +209,14 @@ object ScriptMarket {
      */
     fun fetch(ctx: Context, codeUrl: String): String {
         val url = runCatching { URL(codeUrl) }.getOrElse { throw MarketException(Fail.CONTENT) }
-        val host = url.host.orEmpty().lowercase()
-        val hostOk = host == "greasyfork.org" || host.endsWith(".greasyfork.org")
-        if (url.protocol != "https" || !hostOk) {
-            Log.w(TAG, "拒绝非 greasyfork 的安装地址: $codeUrl")
+        // 域白名单从**已注册的来源**派生，而不是写死 greasyfork。
+        //
+        // 写死的话，换源之后每个脚本都会被自己的 fetch 拒掉（"拒绝非 greasyfork 的地址"），
+        // 而报错说的是"内容异常"，看起来像脚本坏了 —— 实际是白名单没跟着换源走。
+        // 派生之后新增来源只要实现 ScriptSource.owns()，这里不用改。
+        val allowed = url.protocol == "https" && SOURCES.any { it.owns(codeUrl) }
+        if (!allowed) {
+            Log.w(TAG, "拒绝非白名单来源的安装地址: $codeUrl")
             throw MarketException(Fail.CONTENT)
         }
         val body = httpGet(ctx, url)

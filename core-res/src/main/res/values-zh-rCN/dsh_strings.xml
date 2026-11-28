@@ -2332,4 +2332,6 @@
     <string name="dsh_ext_restart_later">稍后</string>
     <string name="dsh_ext_pending_restart">待重启</string>
     <string name="dsh_ext_restart_confirm_body">重启会中断当前操作，未保存的内容可能丢失。继续吗？</string>
+    <string name="dsh_userscripts_market_source">来源</string>
+    <string name="dsh_userscripts_market_source_current">当前使用</string>
 </resources>

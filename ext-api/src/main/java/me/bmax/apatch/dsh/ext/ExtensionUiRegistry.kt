@@ -130,6 +130,20 @@ object ExtensionUiRegistry {
         /** 面板标题；空 = 宿主用扩展名（多数扩展不关心标题怎么写）。 */
         val title: String,
         val content: SlotContent,
+        /**
+         * true = 扩展自绘整页；false（默认）= 宿主套一层底部弹层。
+         *
+         * ## 为什么要有两种
+         *
+         * 底部弹层适合「几个开关 + 一段说明」这类小面板：宿主负责背景遮罩、拖动关闭、
+         * 圆角与最大高度，扩展只管画内容，写起来最省事。
+         *
+         * 但配置一复杂（多 Tab、列表、实时日志、要占满高度的编辑器）就撑不住了：
+         * 弹层高度受限、不能有自己的顶栏、滚动与宿主的手势打架。这类扩展需要**整页**。
+         *
+         * 默认 false 保证旧扩展的 `registerConfigPanel(...)` 行为完全不变。
+         */
+        val fullPage: Boolean = false,
     )
 
     /** 扩展**独占**了哪个界面面（见 [ownedSurfaces]）。 */
@@ -348,6 +362,37 @@ object ExtensionUiRegistry {
         panels[extensionId] = ConfigPanel(extensionId, title, content)
         ExtLog.info("[" + extensionId + "] 已注册配置面板")
     }
+
+    /**
+     * 注册**整页**配置（扩展自绘，不套弹层）。
+     *
+     * 与 [registerConfigPanel] 的区别只有渲染方式：这里会额外向 [pages] 注册一个
+     * 固定 id 的整页，于是扩展自己也能用 [configPageId] 跳进来（比如从它自己的
+     * 主界面放一个「设置」入口）。
+     *
+     * 为什么保留 registerConfigPanel 而不直接改它的签名：那是公开 API，
+     * 已发布的扩展用二进制引用它 —— 加参数会让旧 .dshx 在运行期 NoSuchMethodError。
+     */
+    fun registerConfigPage(extensionId: String, title: String = "", content: SlotContent) {
+        if (ExtensionGate.isLatched()) {
+            ExtLog.log("[ext:" + extensionId + "] registerConfigPage 被熔断拦截，未注册")
+            return
+        }
+        panels[extensionId] = ConfigPanel(extensionId, title, content, fullPage = true)
+        // 同时注册成通用页面：扩展可以自己 navigate(configPageId(id))，
+        // 宿主点卡片「配置」时也走同一条路由 —— 两边渲染的是同一个 composable，
+        // 不会出现「从卡片进来和从扩展自己进来长得不一样」。
+        registerPage(extensionId, Page(id = configPageId(extensionId), title = title, content = content))
+        ExtLog.info("[" + extensionId + "] 已注册整页配置")
+    }
+
+    /**
+     * 整页配置页的固定 id。
+     *
+     * 用 "config:" 前缀而不是让扩展自己起名：宿主点「配置」时必须能算出目标路由，
+     * 而这个约定只有一处定义才不会两边写歪。
+     */
+    fun configPageId(extensionId: String): String = "config:" + extensionId
 
     /** 取某个扩展的配置面板（没有则 null = 卡片上显示空态）。熔断返回 null。 */
     fun configPanel(extensionId: String): ConfigPanel? =

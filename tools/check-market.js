@@ -25,6 +25,14 @@ const { read } = require("./_paths.js");
 
 const ROOT = __dirname + "/..";
 const MARKET = read("app/src/main/java/me/bmax/apatch/dsh/ScriptMarket.kt");
+// 多源改造之后，来源相关的实现分散在三个文件里（见 ScriptSource 的 KDoc）：
+//  - ScriptMarket.kt      HTTP、大小上限、错误分类、来源注册表、fetch 的白名单
+//  - ScriptCatSource.kt   国内默认可用的来源
+//  - GreasyForkSource.kt  原唯一来源，保留为备用
+// 断言要跟着读全，否则"把基址改回 greasyfork.org"这类错就检不出来了。
+const SOURCE_CAT = read("app/src/main/java/me/bmax/apatch/dsh/userscripts/ScriptCatSource.kt");
+const SOURCE_GF = read("app/src/main/java/me/bmax/apatch/dsh/userscripts/GreasyForkSource.kt");
+const ALL_SOURCES = MARKET + "\n" + SOURCE_CAT + "\n" + SOURCE_GF;
 const SCREEN = fs.readFileSync(
   require("path").join(ROOT, "app/src/main/java/me/bmax/apatch/ui/screen/ScriptMarketScreen.kt"),
   "utf8",
@@ -46,8 +54,12 @@ console.log("\n── 端点与外壳 ──");
   // 要求斜杠的话这行永远绿，"把基址改回 greasyfork.org" 这个错就漏了。
   ok(!/https:\/\/greasyfork\.org[\/"]/.test(MARKET),
     "不再出现 greasyfork.org 的 API 基址（安装地址来自响应的 code_url）");
-  ok(/scripts\.json\?q=/.test(MARKET) && /per_page=\$PER_PAGE/.test(MARKET),
-    "搜索带 q 与 per_page（默认 100/上限 200，我们只要一页）");
+  // q 与 per_page 是 GreasyFork 的参数；ScriptCat 用 keyword 与 pageSize。
+  // 两个都要在，因为它们是两个来源各自的正确写法 —— 只留一个说明另一个写错了。
+  ok(/scripts\.json\?q=/.test(SOURCE_GF) && /per_page=/.test(SOURCE_GF),
+    "GreasyFork 搜索带 q 与 per_page（默认 100/上限 200，我们只要一页）");
+  ok(/keyword=/.test(SOURCE_CAT) && /pageSize=/.test(SOURCE_CAT),
+    "ScriptCat 搜索带 keyword 与 pageSize（实测参数名，写错会被当成浏览）");
   // PER_PAGE 已放宽为 public（:app 的界面要读它，跨模块 internal 不可见）。
   ok(/const val PER_PAGE = 20/.test(MARKET) && /ScriptMarket\.PER_PAGE/.test(SCREEN),
     "页大小是一个常量，界面判断「还有下一页」用的是同一个（两处写死必然写歪）");
@@ -83,9 +95,19 @@ console.log("\n── locale：走路径，写错 406 ──");
 
 console.log("\n── 安装地址与正文：两条硬约束 ──");
 {
-  ok(/url\.protocol != "https"/.test(MARKET), "只收 https");
-  ok(/host\.endsWith\("\.greasyfork\.org"\)/.test(MARKET) && /host == "greasyfork\.org"/.test(MARKET),
-    "只收 greasyfork 的域（code_url 来自网络响应，别处就等于拉任意 URL）");
+  ok(/url\.protocol == "https"/.test(MARKET) || /url\.protocol != "https"/.test(MARKET),
+    "只收 https");
+  // 白名单必须从**已注册来源**派生，不能写死 greasyfork。
+  //
+  // 写死的话换源之后每个脚本都会被自己的 fetch 拒掉，而报错说"内容异常"，
+  // 看起来像脚本坏了 —— 实际是白名单没跟着换源走。
+  ok(/SOURCES\.any \{ it\.owns\(/.test(MARKET),
+    "fetch 的域白名单从 SOURCES 派生（写死 greasyfork 会让换源后全部装不上）");
+  // 每个来源自己声明 owns()，宿主不再集中维护域名清单。
+  ok(/override fun owns\(url: String\)/.test(SOURCE_CAT) && /override fun owns\(url: String\)/.test(SOURCE_GF),
+    "每个来源都实现了 owns()");
+  ok(/host == "scriptcat\.org" \|\| host\.endsWith\("\.scriptcat\.org"\)/.test(SOURCE_CAT),
+    "ScriptCat 的 owns() 认 scriptcat.org 及其子域");
   ok(/body\.contains\("==UserScript=="\)/.test(MARKET),
     "正文必须含 ==UserScript==（服务端出错时回的是 HTML/JSON）");
 }

@@ -2358,4 +2358,6 @@ Downloads and replaces container system files while preserving sessions, plugins
     <string name="dsh_ext_restart_later">Later</string>
     <string name="dsh_ext_pending_restart">Restart to apply</string>
     <string name="dsh_ext_restart_confirm_body">Restarting interrupts whatever is running; unsaved work may be lost. Continue?</string>
+    <string name="dsh_userscripts_market_source">Source</string>
+    <string name="dsh_userscripts_market_source_current">In use</string>
 </resources>

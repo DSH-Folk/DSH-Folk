@@ -1305,7 +1305,22 @@ private fun ExtensionsPane(
                         onConfigClick = {
                             // 点「配置」= 明确的「我要看这一个」，顺手把红色移除态撤掉
                             pendingUninstall = null
-                            configId = record.id
+                            // 扩展声明了整页配置就跳整页（它自己画顶栏/Tab/滚动），
+                            // 否则走宿主套的底部弹层。
+                            //
+                            // 判据取注册表里的 ConfigPanel.fullPage，而不是在这里猜扩展
+                            // "看起来复不复杂" —— 渲染方式由扩展声明，宿主只负责照办。
+                            val panel = me.bmax.apatch.dsh.ext.ExtensionUiRegistry.configPanel(record.id)
+                            if (panel?.fullPage == true) {
+                                navigator.navigate(
+                                    ExtensionPageScreenDestination(
+                                        pageId = me.bmax.apatch.dsh.ext.ExtensionUiRegistry
+                                            .configPageId(record.id),
+                                    ),
+                                )
+                            } else {
+                                configId = record.id
+                            }
                         },
                         onToggle = { checked ->
                             pendingUninstall = null
