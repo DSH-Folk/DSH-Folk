@@ -57,6 +57,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,8 +73,10 @@ import com.ramcosta.composedestinations.generated.destinations.FunctionSettingsS
 import com.ramcosta.composedestinations.generated.destinations.SecuritySettingsScreenDestination
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.bmax.apatch.dsh.DshPhase
+import me.bmax.apatch.dsh.DshPortConfig
 import me.bmax.apatch.dsh.DshRuntime
 import me.bmax.apatch.dsh.HarnessService
 import me.bmax.apatch.dsh.DshHostPrompt
@@ -81,6 +84,7 @@ import me.bmax.apatch.dsh.PermissionManager
 import me.bmax.apatch.dsh.PortConflictAction
 import me.bmax.apatch.ui.theme.BackgroundConfig
 import me.bmax.apatch.util.ui.HomeBottomSpacer
+import me.bmax.apatch.util.ui.showToast
 import me.bmax.apatch.res.R as CoreR
 import me.bmax.apatch.ui.component.SeedPluginsDialog
 
@@ -101,6 +105,10 @@ fun HomeScreenDsh(
     navigator: DestinationsNavigator,
 ) {
     val context = LocalContext.current
+    // 「端口被占用」对话框里的「释放旧进程」要跑容器命令（几秒），必须离开组合线程。
+    // 声明在函数顶层而不是 if 块里：条件块里的 remember 会随条件重建，作用域跟着换 ——
+    // 这里要的是「页面还活着就一直有效」的那一个。
+    val scope = rememberCoroutineScope()
     val state by DshRuntime.state.collectAsStateWithLifecycle()
     val perm by PermissionManager.status.collectAsStateWithLifecycle()
     // openWeb 分流住在 DshHomeUiState 上（state 是 DshRuntime.State，没有这个方法）
@@ -302,8 +310,17 @@ fun HomeScreenDsh(
     }
 
     if (state.portConflict) {
+        // 「释放旧进程」的结果要看得见：成功时对话框随 portConflict 清零自己消失（服务开始
+        // 重新引导），失败时必须说清为什么，否则用户点一下什么都没发生 —— 那和按钮坏了
+        // 没有区别。杀进程在容器里跑（几秒），所以放到协程里，不能卡住组合。
         PortConflictDialog(
             port = state.port,
+            onRelease = {
+                scope.launch {
+                    val freed = withContext(Dispatchers.IO) { DshPortConfig.releaseOccupant() }
+                    if (!freed) showToast(context, CoreR.string.dsh_port_release_failed, state.port)
+                }
+            },
             onAuto = { DshRuntime.resolvePortConflict(PortConflictAction.AUTO) },
             onManual = { p -> DshRuntime.resolvePortConflict(PortConflictAction.MANUAL, p) },
             onForce = { DshRuntime.resolvePortConflict(PortConflictAction.FORCE) },
@@ -312,7 +329,14 @@ fun HomeScreenDsh(
 }
 
 /**
- * 「端口被占用」对话框：换一个 / 手动指定 / 仍用此端口。
+ * 「端口被占用」对话框：释放旧进程 / 换一个 / 手动指定 / 仍用此端口。
+ *
+ * 四个动作对应四种真实情况：
+ *  - **释放旧进程**：占着端口的是我们自己上一次没退干净的 `dsh web`，或另一份共存版。
+ *    这是最常见的一种，也是唯一「不换端口就能继续」的做法 —— 所以放在首选位置。
+ *  - **换一个**：端口确实被别的程序长期占用（用户自己在容器里跑的东西）。
+ *  - **手动指定**：用户知道该用哪个端口（比如他的书签/脚本都指着 3081）。
+ *  - **仍用此端口**：用户明知冲突仍要试（例如那个进程其实马上就要退出）。
  *
  * 不允许点外部关闭 —— 冲突没解决就放用户回首页，服务永远是停的，反而更糊涂。
  * 「手动指定」复用同一个 AlertDialog，切换出数字输入框。
@@ -320,6 +344,7 @@ fun HomeScreenDsh(
 @Composable
 private fun PortConflictDialog(
     port: Int,
+    onRelease: () -> Unit,
     onAuto: () -> Unit,
     onManual: (Int) -> Unit,
     onForce: () -> Unit,
@@ -373,6 +398,13 @@ private fun PortConflictDialog(
             }
         },
         dismissButton = {
+            // 「释放旧进程」放在这里（而不是挤进 confirmButton 那一排）：它是**首选**动作 ——
+            // 端口被占用十有八九是我们自己上一次没退干净的 dsh，或另一份共存版；
+            // 把残留收掉比换端口更接近用户真正想要的结果（换端口会在新端口上再起一份，
+            // 旧的继续占着内存）。失败时由调用方 toast 说明，对话框留在原地。
+            if (!showInput) {
+                TextButton(onClick = onRelease) { Text(stringResource(CoreR.string.dsh_port_release)) }
+            }
             TextButton(onClick = onForce) { Text(stringResource(CoreR.string.dsh_port_force)) }
         },
     )

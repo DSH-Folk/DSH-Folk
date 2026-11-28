@@ -39,7 +39,9 @@ class HarnessService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        // 比对用本 APK 的 action（按包名拼，见 [actionStop]）：写死字面量会让 debug 版
+        // 与正式版的「停止」互相不认，通知栏那颗停止按钮就点不动。
+        if (intent?.action == actionStop(this)) {
             DshRuntime.stopServer()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -50,10 +52,10 @@ class HarnessService : Service() {
         //
         // 注意判的是 intent 的 action 而不是「进程是不是刚起来」：系统按 START_STICKY
         // 重建服务时给的 intent 是 null，那种情况应当照常拉起 —— 容器本来在跑，是被杀的。
-        val fromAutostart = intent?.action == ACTION_AUTOSTART
+        val fromAutostart = intent?.action == actionAutostart(this)
         // HOLD：自动化工作流长跑期间把进程钉住用的。它**不**顺带拉容器 —— 纯 shell 的工作流
         // 不该因为自己存在就启动一整套 DSH（需要 DSH 的工作流由 trigger 节点自己要求）。
-        val fromHold = intent?.action == ACTION_HOLD
+        val fromHold = intent?.action == actionHold(this)
         val wantContainer = when {
             fromHold -> false
             fromAutostart -> DshAutostart.startContainer(applicationContext)
@@ -130,7 +132,7 @@ class HarnessService : Service() {
         )
         val stopIntent = PendingIntent.getService(
             this, 1,
-            Intent(this, HarnessService::class.java).apply { action = ACTION_STOP },
+            Intent(this, HarnessService::class.java).apply { action = actionStop(this@HarnessService) },
             PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -147,16 +149,44 @@ class HarnessService : Service() {
     companion object {
         const val CHANNEL_ID = "dsh_harness"
         const val NOTIFICATION_ID = 1001
-        const val ACTION_STOP = "top.funcun.dshfolk.action.STOP_HARNESS"
+
+        /**
+         * action 的**后缀**（不含包名）。
+         *
+         * 为什么不再是一个完整的字面量：原来的三个 action 都写死成
+         * `"top.funcun.dshfolk.action.*"`，而 action 名字本身不参与任何解析 —— 它只是
+         * 一个字符串标签。真正需要它的是「谁去启动这个服务」，而启动方有三路：本应用
+         * 自己（[start] / [hold] / [autostart]）、root 脚本（`am -a <action>`）、以及
+         * **共存版**（正式版与 debug 版同装时，两个 APK 各有自己的 HarnessService）。
+         *
+         * 写死包名的后果是：debug 版（applicationId 是 top.funcun.folkpatch.debug）自启动
+         * 时 root 脚本打的仍是正式版那个 action，于是**把正式版的服务拉起来**（或谁也拉不
+         * 起来，因为组件名虽然对、action 却是另一套）。这不是安全问题，而是「装了 debug
+         * 版却启动了 release 版容器」这种最难查的错位。
+         *
+         * 所以 action 一律由 [action] 按 `context.packageName` 拼出来。**不能**写成
+         * `const val`：const 要求编译期常量，读不了运行时包名。改成函数之后，
+         * 三处启动方各自传自己的 Context，自然就指向自己那个 APK 的服务。
+         */
+        private const val ACTION_STOP_SUFFIX = ".action.STOP_HARNESS"
+        private const val ACTION_AUTOSTART_SUFFIX = ".action.AUTOSTART"
+        private const val ACTION_HOLD_SUFFIX = ".action.HOLD_HARNESS"
+
+        /** 把 action 后缀拼成**本 APK** 的完整 action（见 [ACTION_STOP_SUFFIX] 的说明）。 */
+        private fun action(context: Context, suffix: String): String =
+            context.packageName + suffix
+
+        /** 停止用的 action。 */
+        fun actionStop(context: Context): String = action(context, ACTION_STOP_SUFFIX)
 
         /**
          * 自启动专用的 action。
          *
          * 存在的理由只有一个：让 [onStartCommand] 分得清「用户点了启动」和「开机自动起来」，
-         * 后者才受「是否同时拉起容器」那个开关约束。字面量同时写在
-         * `assets/dsh-folk-autostart.sh` 里（root 脚本用 `am -a` 传它），改这里要一起改。
+         * 后者才受「是否同时拉起容器」那个开关约束。完整 action 会被 [DshAutostart] 填进
+         * `assets/dsh-folk-autostart.sh` 的 `__ACTION__` 占位符（root 脚本用 `am -a` 传它）。
          */
-        const val ACTION_AUTOSTART = "top.funcun.dshfolk.action.AUTOSTART"
+        fun actionAutostart(context: Context): String = action(context, ACTION_AUTOSTART_SUFFIX)
 
         /**
          * 「只占住进程」专用 action：自动化工作流开始跑时用它。
@@ -166,28 +196,30 @@ class HarnessService : Service() {
          * 起又要读「自启是否连容器一起拉起」那个用户开关，语义也不对。HOLD 的语义只有一条：
          * 进程别被系统回收掉，容器的事一概不碰。
          */
-        const val ACTION_HOLD = "top.funcun.dshfolk.action.HOLD_HARNESS"
+        fun actionHold(context: Context): String = action(context, ACTION_HOLD_SUFFIX)
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, HarnessService::class.java))
         }
 
-        /** 工作流运行期间把进程钉住（见 [ACTION_HOLD]）。 */
+        /** 工作流运行期间把进程钉住（见 [actionHold]）。 */
         fun hold(context: Context) {
             context.startForegroundService(
-                Intent(context, HarnessService::class.java).apply { action = ACTION_HOLD }
+                Intent(context, HarnessService::class.java).apply { action = actionHold(context) }
             )
         }
 
         /** 自启动路径专用入口（广播 / 无障碍两条都走它；root 脚本走 `am` 直接指同一个 action）。 */
         fun autostart(context: Context) {
             context.startForegroundService(
-                Intent(context, HarnessService::class.java).apply { action = ACTION_AUTOSTART }
+                Intent(context, HarnessService::class.java).apply { action = actionAutostart(context) }
             )
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, HarnessService::class.java).apply { action = ACTION_STOP })
+            context.startService(
+                Intent(context, HarnessService::class.java).apply { action = actionStop(context) }
+            )
         }
     }
 }

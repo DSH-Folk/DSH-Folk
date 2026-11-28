@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Log
-import me.bmax.apatch.BuildConfig
 
 /**
  * 直接把「数据目录」的持久化 URI 权限授给用户勾选的文件管理器，绕开系统选择器那一步发放。
@@ -144,7 +143,7 @@ object DshDocsAccess {
     }
 
     /** 数据目录 root 的 tree URI —— 文件管理器会 take 的就是它。 */
-    fun rootTreeUri(): Uri = DocumentsContract.buildTreeDocumentUri(authority(), ROOT_DOC_ID)
+    fun rootTreeUri(ctx: Context): Uri = DocumentsContract.buildTreeDocumentUri(authority(ctx), ROOT_DOC_ID)
 
     /** 本对象记录下来的、授过权的包名（用户撤销前一直有效）。 */
     fun grantedPackages(ctx: Context): List<String> =
@@ -161,7 +160,7 @@ object DshDocsAccess {
             return false
         }
         return runCatching {
-            ctx.grantUriPermission(packageName, rootTreeUri(), FLAGS)
+            ctx.grantUriPermission(packageName, rootTreeUri(ctx), FLAGS)
             remember(ctx, packageName)
             true
         }.getOrElse {
@@ -183,7 +182,7 @@ object DshDocsAccess {
         if (granted.isEmpty()) return false
         var any = false
         for (pkg in granted) {
-            runCatching { ctx.revokeUriPermission(pkg, rootTreeUri(), FLAGS_ACCESS) }
+            runCatching { ctx.revokeUriPermission(pkg, rootTreeUri(ctx), FLAGS_ACCESS) }
                 .onSuccess { any = true }
                 .onFailure { Log.w(TAG, "revokeUriPermission($pkg) failed", it) }
         }
@@ -223,7 +222,17 @@ object DshDocsAccess {
             true
         }.getOrDefault(false)
 
-    private fun authority(): String = "${BuildConfig.APPLICATION_ID}.documents"
+    /**
+     * provider authority：**必须**取运行时包名。
+     *
+     * manifest 里写的是 `${applicationId}.documents` —— 那个占位符在打包时被本 APK 的
+     * applicationId 替换。用 BuildConfig.APPLICATION_ID 拼在改名/共存场景下（正式版
+     * top.funcun.dshfolk 与 debug 版 top.funcun.folkpatch.debug 同装）会与 manifest 失配：
+     * 授权/撤销落在一个没有 provider 声明的 authority 上，系统静默忽略或抛
+     * IllegalArgumentException，表现成「授权成功但文件管理器里还是空的」。
+     * context.packageName 是系统认定的本进程包名，永远与 manifest 一致。
+     */
+    private fun authority(ctx: Context): String = "${ctx.packageName}.documents"
 
     private const val TAG = "DshDocsAccess"
     private const val PREFS = "dsh_docs_access"

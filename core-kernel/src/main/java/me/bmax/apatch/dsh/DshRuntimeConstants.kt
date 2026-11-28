@@ -69,18 +69,33 @@ const val READY_TIMEOUT_MS = 180_000L
 const val READY_HEARTBEAT_MS = 15_000L
 
 /**
- * 端口已响应后，再等认证 token 多久才按「没有 token」继续。
+ * 端口已响应后，等认证 token 的上限。**等不到就中止启动**（不再退回无 token 地址）。
+ *
+ * ## 为什么必须等
  *
  * web 服务器**激活即监听**（dsh-host-webserver：「Activation listens immediately」），
  * 而带 token 的那行 URL 是**插件树加载完**才打印的（dsh-web-app 的 announceReady 等
  * `loader.await()`），两者之间有一段时间差；这段时间里发出的地址没有 token，打开就是
  * 认证墙。等这个差值是修掉「外部浏览器打开时链接没有 token」的关键。
  *
- * 取 30s：手机上插件树加载通常在这个量级以内。等不到也不卡死 —— 超时就按无 token
- * 继续（那说明这份运行时的输出格式变了，日志里会写明）。
+ * ## 为什么从 30s 放宽到 90s
+ *
+ * 30s 是「插件树加载通常在这个量级以内」的估计值，而真机日志里慢机器的插件树加载
+ * （尤其是首次启动要展开 pnpm 链接、或 proroot 的 --link2symlink 在搬文件）会顶到
+ * 60s 以上。超时的代价已经从「照常可用」变成「本次启动失败」，所以余量必须给够 ——
+ * 90s 覆盖真机观测到的最慢情况，又不至于让真故障等太久（外面还有
+ * [READY_TIMEOUT_MS] 180s 的总闸门）。
+ *
+ * ## 为什么不再「按无 token 继续」
+ *
+ * 旧行为是：等不到就退回 `http://127.0.0.1:port/` 裸地址，理由是「别表现成启动卡住」。
+ * 但那是一个**必然撞认证墙**的地址：用户点开 WebUI 看到的是 bad_token / 登录页，
+ * 而界面上写着「运行中」。错误信息与真实原因完全对不上，比直接报错糟糕得多 ——
+ * 用户会去怀疑 WebUI、怀疑浏览器、怀疑账号，唯独不会想到「token 没等到」。
+ * 所以现在超时 = 本次启动失败，并在文案里写清下一步该做什么。
  */
 @InternalKernelApi
-const val TOKEN_WAIT_MS = 30_000L
+const val TOKEN_WAIT_MS = 90_000L
 
 /**
  * Releases API 的分页参数。

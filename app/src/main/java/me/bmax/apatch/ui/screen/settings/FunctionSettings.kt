@@ -1482,7 +1482,10 @@ fun FunctionSettingsContent(
                                 ) {
                                     // 路一：系统选择器（任何文件管理器都走这条）
                                     TextButton(onClick = {
-                                        val authority = "${BuildConfig.APPLICATION_ID}.documents"
+                                        // authority 取运行时包名：manifest 声明的是
+                                        // `${applicationId}.documents`，共存版下 BuildConfig
+                                        // 常量可能与之失配，选择器会打不开（或落到空目录）。
+                                        val authority = "${context.packageName}.documents"
                                         val dshHome = DshEnv.dshHome(context)
                                         val base = context.dataDir.canonicalFile.path
                                         val initialDocId = runCatching {

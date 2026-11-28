@@ -33,6 +33,7 @@
     <string name="dsh_copy_log">复制日志</string>
     <string name="dsh_log_copied">日志已复制</string>
     <string name="dsh_export_log">导出日志</string>
+    <string name="dsh_log_export_failed">导出日志失败（缓存目录不可写，或文件共享组件不可用）</string>
     <string name="dsh_open_webui">打开 Web 界面</string>
     <!-- 内置 WebUI 容器 -->
     <string name="dsh_webui_reload">刷新</string>
@@ -802,6 +803,8 @@
     <string name="dsh_port_change_auto">换一个端口</string>
     <string name="dsh_port_change_manual">手动指定</string>
     <string name="dsh_port_force">仍用此端口</string>
+    <string name="dsh_port_release">释放旧进程</string>
+    <string name="dsh_port_release_failed">没能释放端口 %1$d：占用它的进程没有退出。请改用「换一个端口」，或到设置里停止服务后再手动处理。</string>
 
     <!-- 局域网访问 -->
     <string name="dsh_lan_title">局域网访问</string>
@@ -1342,7 +1345,9 @@
     <string name="dsh_log_ready">服务已就绪: http://127.0.0.1:%1$d/</string>
     <string name="dsh_log_token_waiting">正在等 WebUI 认证 token（服务先监听、带 token 的地址后打印）</string>
     <string name="dsh_log_token_captured">已捕获 WebUI 认证 token（%1$d 字符）</string>
-    <string name="dsh_log_token_timeout">等了 %1$d 秒仍没等到 WebUI 认证 token，按不带 token 的地址继续 —— 打开 WebUI 可能要求重新认证</string>
+    <string name="dsh_log_token_timeout">等了 %1$d 秒仍没等到 WebUI 认证 token，已中止本次启动（不会给出不带 token 的地址）</string>
+    <string name="dsh_err_token_timeout">启动失败：%1$d 秒内没等到 WebUI 认证 token。带 token 的地址由 dsh 在插件树加载完成后打印，没打印通常说明插件树卡住或加载失败 —— 请看上面的启动日志，可先「重启服务」重试一次；反复出现请到「设置 → 功能 → 重建插件依赖」。</string>
+    <string name="dsh_err_port_taken_by_other">启动失败：端口 %1$d 已被别的进程占用（常见原因：上次退出后残留的 dsh 进程，或同一台设备上的另一个 DSH-Folk 共存版）。请用「换一个端口」重试，或先结束占用该端口的进程。</string>
     <string name="dsh_log_switched_to_proot">已切回 proot，请重新启动服务</string>
     <string name="dsh_log_plugin_stage_failure">失败发生在插件树加载阶段，与容器运行时无关，保留 proroot</string>
     <string name="dsh_log_proroot_failed">proroot 启动失败（%1$s），已自动切回 proot</string>
@@ -1351,7 +1356,7 @@
     <string name="dsh_log_arch_mismatch_redownload">已安装的运行时架构与本机不符，正在重新下载正确的版本…</string>
     <string name="dsh_log_node_machine">rootfs 里的 node 是 e_machine=%1$d，本机需要 %2$d</string>
     <string name="dsh_log_retry_with_proot">用 proot 重试启动…</string>
-    <string name="dsh_log_port_busy">端口 %1$d 已被占用，等待用户选择（换端口 / 手动指定 / 仍用此端口）</string>
+    <string name="dsh_log_port_busy">端口 %1$d 已被占用（可能是上次退出后残留的进程，或同一台设备上的另一个 DSH-Folk 共存版），等待用户选择（换端口 / 手动指定 / 仍用此端口）</string>
     <string name="dsh_log_bridge_up">文件桥已启动：容器内可用 dsh-fs（根目录 /sdcard）、dsh-native（原生能力）</string>
     <string name="dsh_log_bridge_failed">文件桥启动失败: %1$s</string>
     <string name="dsh_log_speedtest_start">自动测速选择下载源…</string>

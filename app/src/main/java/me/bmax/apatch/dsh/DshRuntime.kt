@@ -429,6 +429,32 @@ object DshRuntime : DshRuntimeHost {
     private var prorootFellBack = false
 
     /**
+     * 子进程的日志里出现了「端口绑定失败」（EADDRINUSE）。
+     *
+     * 为什么必须单独记一个标志：node 的 EADDRINUSE 是**进程还在跑**（dsh 的 CLI 层没崩，
+     * 只是 webserver 绑不上端口），所以「进程已退出」那条判据永远不成立，而端口探测
+     * （[isPortInUse] + [httpResponds]）会因为**别人**的进程正在监听而返回 true ——
+     * 于是 [awaitReady] 会把「端口上是别人的服务」当成「我们起来了」。
+     *
+     * 有标志之后，[awaitReady] 在下一轮心跳就能直接中止并报「端口被占用」，
+     * 而不是傻等满 [READY_TIMEOUT_MS]（180s）再给一句没头没尾的「启动超时」。
+     */
+    @Volatile
+    private var portBindFailed = false
+
+    /**
+     * dsh 启动日志里「端口绑定失败」的签名。
+     *
+     * 覆盖三层可能的输出：node 原生的 `EADDRINUSE`、Node 的 `listen EADDRINUSE`
+     * 前缀，以及常见的中文/英文包装文案。宁可多认几种 —— 误报的代价是「本来要等 180s
+     * 的错误变成 3s 就报出来」，而漏报的代价是用户白等三分钟且拿到错误的原因。
+     */
+    private val PORT_BIND_FAIL_RE = Regex(
+        "EADDRINUSE|address already in use|端口.{0,6}(已被占用|被占用|冲突)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
      * 记一次 proroot 启动失败；达上限强制切回 proot。返回是否触发了回退。
      *
      * 插件层面的失败不算：见 [PLUGIN_FAILURE_MARKS]。
@@ -1408,6 +1434,9 @@ object DshRuntime : DshRuntimeHost {
         clearLog()
         // dsh 每次启动都会生成新 token，不能沿用上一个进程的认证地址。
         _state.update { it.copy(webToken = null) }
+        // 上一轮的「端口绑定失败」不能留到这一轮：用户可能已经换过端口/结束了残留进程，
+        // 留着会让新的启动在第一次心跳就被判死。
+        portBindFailed = false
 
         if (lanEnabled()) patchLanHost()
         // 存储补丁直接打 v3（rename 发布）。这里曾经先调 restoreAttachmentStore() 把
@@ -1599,6 +1628,13 @@ object DshRuntime : DshRuntimeHost {
                         if (m != null) {
                             _state.update { s -> s.copy(webToken = m.groupValues[1]) }
                         }
+                    }
+                    // 端口绑定失败要**立刻**记下来（见 [portBindFailed]）：这种状态下
+                    // 进程活着、端口也有人监听（是别人的），光靠 isPortInUse/httpResponds
+                    // 判断会把别人的服务当成自己的。
+                    if (!portBindFailed && PORT_BIND_FAIL_RE.containsMatchIn(line)) {
+                        portBindFailed = true
+                        appendLog("[port] 检测到端口绑定失败（见上面那行 EADDRINUSE）")
                     }
                 }
             } catch (_: Exception) {
@@ -2140,6 +2176,24 @@ object DshRuntime : DshRuntimeHost {
                     )
                 }
             }
+            // 端口绑定失败：**立刻**中止，不等满 READY_TIMEOUT_MS。
+            //
+            // 这一条必须排在「就绪判定」**之前**：EADDRINUSE 时 dsh 进程还活着，而端口上
+            // 监听的是**别人**的进程 —— isPortInUse + httpResponds 都会返回 true，于是
+            // 就绪判定会把别人的服务当成自己的。排到后面就等于没判。
+            //
+            // 也不走 proroot 回退：换运行时不会让一个被占用的端口空出来，那只会让用户
+            // 多等一轮一模一样的失败。
+            if (portBindFailed) {
+                val detail = str(CoreR.string.dsh_err_port_taken_by_other, port())
+                appendLog("! $detail")
+                // 必须把那个**活着但没用**的进程收掉：它绑不上端口，可 startServer 的守卫
+                // 只看 `serverProcess?.isAlive`，留着它会让用户换完端口再点启动时直接
+                // 被守卫挡回（一句「已有人在启动」），然后又是 180s 超时。先停干净再报错。
+                runCatching { stopServer() }
+                _state.update { it.copy(phase = DshPhase.ERROR, message = detail) }
+                return
+            }
             // 扩展拦截点：**判定「就绪」之前的最后一道口子**。
             //
             // around 返回 false = 扩展认为还不算就绪（例如它发现某个它关心的插件还没加载完），
@@ -2159,7 +2213,10 @@ object DshRuntime : DshRuntimeHost {
                 true
             }
             if (readyOk && isPortInUse(port()) && httpResponds(port())) {
-                awaitWebToken()
+                // 等 token 失败 = 本次启动失败（不再退回无 token 的裸地址，见 awaitWebToken）。
+                // 必须在这里 return：下面那句会把 phase 写成 RUNNING，于是界面显示「运行中」
+                // 而 webUrl 没有 token —— 那正是要消灭的那种「看着成功、点开撞认证墙」。
+                if (!awaitWebToken()) return
                 _state.update {
                     it.copy(
                         phase = DshPhase.RUNNING,
@@ -2196,22 +2253,34 @@ object DshRuntime : DshRuntimeHost {
     }
 
     /**
-     * 等 dsh 打印出带 token 的地址（见 [TOKEN_WAIT_MS]）。
+     * 等 dsh 打印出带 token 的地址（见 [TOKEN_WAIT_MS]）。**等不到就是启动失败。**
      *
      * 不能把「端口响应」当成「可以打开」：web 服务器**激活即监听**，而 token 那行是插件树
      * 加载完才打印的，两者之间的 `webUrl` 是不带 token 的裸地址 —— 用它开 WebUI（内置页或
      * 外部浏览器）都只会撞认证墙。等到了再宣布就绪，所有打开路径拿到的就是带 token 的地址。
      *
-     * 超时不是错误：这份运行时若哪天不再打印 token（[DSH_WEB_TOKEN_RE] 没命中），也得让
-     * 服务照常可用，所以按无 token 继续，只留一行日志说明 —— 否则表现成「启动卡住」，
-     * 比认证墙更难查。
+     * ## 为什么超时不再「按无 token 继续」
+     *
+     * 旧实现超时就放行，于是首页显示「运行中」，而 `webUrl` 是没有 token 的裸地址 ——
+     * 用户点开只会看到 bad_token / 登录页。那等于把一个已知会失败的状态当成成功上报，
+     * 而且失败信息（认证墙）与真实原因（token 没等到）完全对不上，用户只能瞎猜。
+     *
+     * 现在超时 / 子进程早退一律中止本次启动：置 [DshPhase.ERROR] 并给可操作文案。
+     * 「服务其实是好的、只是没打印 token」这种情况由 [TOKEN_WAIT_MS]（90s）的余量覆盖；
+     * 真的超过 90s 还没打印，说明插件树确实卡住了，报错才是对用户有用的信息。
+     *
+     * @return true = 拿到了 token，可以宣布就绪；false = 已置 ERROR，调用方必须中止
      */
-    private suspend fun awaitWebToken() {
-        if (_state.value.webToken != null) return
+    private suspend fun awaitWebToken(): Boolean {
+        if (_state.value.webToken != null) return true
         val deadline = System.currentTimeMillis() + TOKEN_WAIT_MS
         var announced = false
+        // `!portBindFailed` 必须在这个条件里：EADDRINUSE 那行是在 forwardOutput 的协程里
+        // 解析的，比第一次就绪探测可能晚一拍 —— 如果这里不认它，就会对着**别人**正在监听
+        // 的端口空等满 90 秒，最后报「没等到 token」（错的原因），而不是「端口被占用」。
         while (_state.value.webToken == null &&
             System.currentTimeMillis() < deadline &&
+            !portBindFailed &&
             serverProcess?.isAlive != false
         ) {
             if (!announced) {
@@ -2220,13 +2289,32 @@ object DshRuntime : DshRuntimeHost {
             }
             delay(TOKEN_POLL_MS)
         }
+        // 端口绑定失败优先于「等 token 超时」上报：后者只是前者的表象。
+        if (portBindFailed && _state.value.webToken == null) {
+            val detail = str(CoreR.string.dsh_err_port_taken_by_other, port())
+            appendLog("! $detail")
+            runCatching { stopServer() }
+            _state.update { it.copy(phase = DshPhase.ERROR, message = detail) }
+            return false
+        }
         val token = _state.value.webToken
-        if (token == null) {
-            appendLog("! " + str(CoreR.string.dsh_log_token_timeout, TOKEN_WAIT_MS / 1000))
-        } else {
+        if (token != null) {
             // 只记长度，不记 token 本身：长度够用来判断有没有被截断（base64url(32 字节) = 43）
             logInfo(CoreR.string.dsh_log_token_captured, token.length)
+            return true
         }
+        // 子进程已经退了：真正的原因在日志里（插件树失败 / 端口冲突 / 缺 dsh）。
+        // 这时报「等 token 超时」会把那个更具体的原因盖掉，所以只补一行、不覆盖 message。
+        if (serverProcess?.isAlive == false) {
+            appendLog("! " + str(CoreR.string.dsh_log_token_timeout, TOKEN_WAIT_MS / 1000))
+            val detail = pluginTreeFailureHint() ?: str(CoreR.string.dsh_err_process_exited)
+            _state.update { it.copy(phase = DshPhase.ERROR, message = detail) }
+            return false
+        }
+        val detail = str(CoreR.string.dsh_err_token_timeout, (TOKEN_WAIT_MS / 1000).toInt())
+        appendLog("! " + str(CoreR.string.dsh_log_token_timeout, TOKEN_WAIT_MS / 1000))
+        _state.update { it.copy(phase = DshPhase.ERROR, message = detail) }
+        return false
     }
 
     /**
@@ -2248,8 +2336,36 @@ object DshRuntime : DshRuntimeHost {
         }
     }.getOrDefault(false)
 
-    /** 停止 web 服务：先杀容器内的 dsh web，再销毁 proot 进程。 */
-    fun stopServer() {
+    /**
+     * 在容器里杀掉所有 `dsh web` 进程（含别的实例留下的）。
+     *
+     * **单独抽出来**是为了让「端口被占用 → 释放旧进程」这条路复用它，而不是在
+     * [DshPortConfig] 里再抄一份 pgrep 正则 —— 那两份迟早会漂，而漂掉的后果是
+     * 「停止服务」与「释放占用」对同一个进程给出不同结论。
+     *
+     * @return true = 跑完清理命令后端口确实空出来了（或本来就没进程）
+     */
+    internal fun releaseWebProcesses(): Boolean {
+        killWebProcesses()
+        // 判据用「端口现在还通不通」而不是命令退出码：杀进程的 exit code 永远是 0
+        // （末尾那句 `exit 0`），而真正要回答的是「3080 空出来了吗」。
+        // 给端口一点回收时间：TERM→KILL 之后内核要等进程真正退出才释放监听。
+        repeat(5) {
+            if (!isPortInUse(port())) return true
+            Thread.sleep(300)
+        }
+        return !isPortInUse(port())
+    }
+
+    /**
+     * 只在容器里执行那条杀进程命令，**不等**端口回收。
+     *
+     * 与 [releaseWebProcesses] 分开的理由是调用点的线程语义不同：[stopServer] 可能被
+     * `HarnessService.onDestroy` 在主线程上调用，那里多等 1.5 秒就是实打实的 ANR 风险；
+     * 而「释放占用」由 UI 在 IO 协程里调，等得起、也必须等（不等就无法回答
+     * 「到底释放成功了没有」）。
+     */
+    private fun killWebProcesses() {
         runCatching {
             // proot 不隔离 PID，容器内 /proc 看到宿主全部进程 —— 只杀 bin.js web / dsh web，
             // 绝不裸 pkill -f node（会误杀 agent 或用户自己的 node 进程）。
@@ -2278,6 +2394,13 @@ object DshRuntime : DshRuntimeHost {
                 "[ -n \"\$_left\" ] && kill -KILL \$_left 2>/dev/null; exit 0"
             ).waitFor(8, TimeUnit.SECONDS)
         }
+    }
+
+    /** 停止 web 服务：先杀容器内的 dsh web，再销毁 proot 进程。 */
+    fun stopServer() {
+        // 走 killWebProcesses（不等端口回收）：本函数可能在 HarnessService.onDestroy 的
+        // 主线程上被调用，多等 1.5 秒就是 ANR 风险。原来这里就没有等，行为保持不变。
+        killWebProcesses()
         runCatching { serverProcess?.destroyForcibly() }
         serverProcess = null
         startedAt = 0L

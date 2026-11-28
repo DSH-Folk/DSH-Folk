@@ -57,6 +57,41 @@ object DshPortConfig {
      * `setPort` 只是同步 prefs 写 + state 更新，改完端口再调 [bootstrap] 重跑；
      * FORCE 则跳过端口探测、直接 [startAndAwait]。
      */
+    /**
+     * 「释放占用」：把占着端口的那个 dsh 进程收掉，然后重跑引导。
+     *
+     * ## 为什么需要它
+     *
+     * 端口被占用最常见的两种成因都是**我们自己的残留**：上一次没退干净的 `dsh web`
+     * （进程还在、端口还在监听），或者同一台设备上另一个 DSH-Folk 共存版。这两种情况下
+     * 「换端口」是把问题绕开 —— 用户会莫名其妙地在 3081 上又跑起一份，而 3080 上那个
+     * 僵尸进程继续占着内存。真正该做的是把残留收掉。
+     *
+     * ## 为什么复用它而不是另写一套
+     *
+     * 杀进程的命令串（`pgrep -f 'bin.js web'` + 哨兵跳过自己）在 [DshRuntime] 里只有
+     * 一份（[DshRuntime.releaseWebProcesses]）。在这里再抄一遍必然漂：proot 不隔离 PID，
+     * 少一个哨兵就会把清理命令自己杀掉，而那种 bug 只在真机上以「杀不掉」的形式出现。
+     *
+     * ## 失败必须说出来
+     *
+     * 杀不掉（进程卡在 D 状态、容器没起、没有 root）时**不能**假装成功就往下 bootstrap ——
+     * 那会立刻再撞一次端口冲突，用户看到弹窗消失又重新出现，比不响应更困惑。所以
+     * 返回 false，由 UI 提示「没释放成功，请换端口或手动处理」。
+     *
+     * @return true = 端口已空出（或本来就空）并已重新开始引导；false = 没释放成功
+     */
+    fun releaseOccupant(): Boolean {
+        if (!K.ready) return false
+        if (DshRuntime.releaseWebProcesses()) {
+            K.stateFlow.update { it.copy(portConflict = false) }
+            DshRuntime.bootstrap()
+            return true
+        }
+        // 保留 portConflict 标记：UI 的对话框要留在原地，让用户接着选「换端口」。
+        return false
+    }
+
     fun resolvePortConflict(action: PortConflictAction, newPort: Int? = null) {
         if (!K.ready) return
         when (action) {

@@ -24,7 +24,6 @@ import kotlinx.coroutines.withContext
 import com.ramcosta.composedestinations.generated.destinations.LanguagePickerScreenDestination
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import me.bmax.apatch.APApplication
-import me.bmax.apatch.BuildConfig
 import me.bmax.apatch.R
 import me.bmax.apatch.ui.component.ExpressiveCard
 import me.bmax.apatch.ui.component.UpdateChannelPicker
@@ -147,11 +146,23 @@ fun GeneralSettingsContent(
                 showToast(context, CoreR.string.dsh_log_collect_failed)
                 return@launch
             }
-            val uri: Uri = FileProvider.getUriForFile(
-                context,
-                "${BuildConfig.APPLICATION_ID}.fileprovider",
-                bugreport
-            )
+            // authority 取运行时包名（context.packageName），不要用 BuildConfig.APPLICATION_ID：
+            // manifest 里声明的是 `${applicationId}.fileprovider`，而共存版（正式版与 debug 版
+            // 同装）下两者可能不同，拼错就是一个没有 provider 声明的 authority ——
+            // getUriForFile 抛 IllegalArgumentException，用户看到的是「点发送日志 → 闪退」。
+            //
+            // 外面再包一层 runCatching：采集已经成功、只差换 URI 却闪退，用户就白等了一次采集
+            // （那份 gzip 已经写好了）。失败按「这次没采到」提示，与上面那条同口径。
+            val uri: Uri = runCatching {
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    bugreport
+                )
+            }.getOrNull() ?: run {
+                showToast(context, CoreR.string.dsh_log_collect_failed)
+                return@launch
+            }
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 putExtra(Intent.EXTRA_STREAM, uri)
                 type = "application/gzip"

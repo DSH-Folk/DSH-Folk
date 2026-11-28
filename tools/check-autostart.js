@@ -152,9 +152,20 @@ ok(unreplaced.length === 0,
   `脚本里的 ${new Set(placeholders).size} 个占位符都会被替换` + (unreplaced.length ? " → 漏 " + unreplaced.join(",") : ""));
 const stray = replaced.filter((p) => !placeholders.includes(p));
 ok(stray.length === 0, "没有替换脚本里不存在的占位符" + (stray.length ? " → " + stray.join(",") : ""));
-// action 常量确实在 HarnessService 里，且脚本用的是它
-ok(src.hs.includes("const val ACTION_AUTOSTART"), "HarnessService 定义了 ACTION_AUTOSTART");
-ok(render.includes("HarnessService.ACTION_AUTOSTART"), "脚本填的是那个常量而不是硬编码字符串");
+// action 必须按**运行时包名**拼，脚本填的必须就是那个函数的结果。
+//
+// 原来这里钉的是 `const val ACTION_AUTOSTART = "top.funcun.dshfolk.action.AUTOSTART"`。
+// 那条断言看着很严，实际上把**错误实现锁死了**：写死包名的 action 在两版共存
+// （正式版 top.funcun.dshfolk 与 debug 版 top.funcun.folkpatch.debug 同装）时，
+// root 脚本会把**另一个 APK** 的服务拉起来 —— 而门禁一直是绿的。
+// 现在反过来钉：后缀里只有 ".action.*"，完整 action 由 context.packageName 拼。
+ok(src.hs.includes("const val ACTION_AUTOSTART_SUFFIX"), "HarnessService 定义了 ACTION_AUTOSTART_SUFFIX");
+ok(/fun actionAutostart\(\s*context: Context\s*\): String/.test(src.hs),
+  "action 由 fun actionAutostart(context) 按包名拼出来（const val 读不了运行时包名）");
+ok(render.includes("HarnessService.actionAutostart(ctx)"),
+  "脚本填的是那个函数的返回值，而不是任何硬编码字符串");
+ok(!/top\.funcun\.dshfolk\.action/.test(code(src.hs)),
+  "HarnessService 里不再有任何写死包名的 action 字面量（那正是共存版错位的根因）");
 ok(render.includes("ctx.packageName"), "包名取运行时值（debug 包的 applicationId 带后缀）");
 ok(render.includes("HarnessService::class.java.name"), "组件名取运行时值");
 

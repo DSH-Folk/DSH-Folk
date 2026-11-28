@@ -68,7 +68,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import me.bmax.apatch.APApplication
-import me.bmax.apatch.BuildConfig
 import me.bmax.apatch.dsh.DshPhase
 import me.bmax.apatch.dsh.DshRuntime
 import me.bmax.apatch.dsh.HarnessService
@@ -559,16 +558,30 @@ internal fun DshLogCard() {
                     )
                 }
                 IconButton(onClick = {
+                    // 导出失败必须是「提示」而不是「闪退」：共存版（正式版与 debug 版同装）
+                    // 曾经因为 authority 与 manifest 失配，getUriForFile 直接抛
+                    // IllegalArgumentException，用户看到的就是「点导出日志 → 应用退出」。
+                    // authority 已经改成运行时包名（见 exportLogFile），这里再兜一层 ——
+                    // 任何仍然可能抛的路径（cacheDir 写不进去、provider 被禁用）都不该带走进程。
                     val uri = exportLogFile(context, log)
+                    if (uri == null) {
+                        showToast(context, CoreR.string.dsh_log_export_failed)
+                        return@IconButton
+                    }
                     val share = Intent(Intent.ACTION_SEND).apply {
                         putExtra(Intent.EXTRA_STREAM, uri)
                         type = "text/plain"
+                        // ClipData + READ 授权缺一不可：只给 EXTRA_STREAM 时，接收方
+                        // （尤其是系统分享面板里的第三方应用）拿不到读权限，表现为
+                        // 「分享出去是个 0 字节文件 / 打不开」。
                         clipData = ClipData.newRawUri(null, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    context.startActivity(
-                        Intent.createChooser(share, context.getString(CoreR.string.dsh_export_log)),
-                    )
+                    runCatching {
+                        context.startActivity(
+                            Intent.createChooser(share, context.getString(CoreR.string.dsh_export_log)),
+                        )
+                    }.onFailure { showToast(context, CoreR.string.dsh_log_export_failed) }
                 }) {
                     Icon(
                         Icons.Outlined.Share,
@@ -595,13 +608,26 @@ internal fun DshLogCard() {
     }
 }
 
-/** 把启动日志写成 cache 里的 txt，并返回可分享的 content:// URI。 */
-private fun exportLogFile(context: Context, log: String): Uri {
+/**
+ * 把启动日志写成 cache 里的 txt，并返回可分享的 content:// URI；失败返回 null。
+ *
+ * 返回可空而不是直接抛：这条路径上的一切失败（写盘失败、provider 未声明、authority
+ * 与 manifest 失配）都是「这次导不出去」，不是「应用该退出」。调用方负责提示。
+ */
+private fun exportLogFile(context: Context, log: String): Uri? = runCatching {
     val dir = File(context.cacheDir, "dsh-logs")
     dir.mkdirs()
     val file = File(dir, "dsh-startup-${System.currentTimeMillis()}.txt")
     file.writeText(log.ifEmpty { "(empty)" })
-    return FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
-}
+    // authority 必须取**运行时包名**，不能用 BuildConfig.APPLICATION_ID。
+    //
+    // 共存版（正式版 top.funcun.dshfolk 与 debug 版 top.funcun.folkpatch.debug 同时装在
+    // 一台设备上）里两者不相等，而 manifest 里声明的是 `${applicationId}.fileprovider`
+    // —— 打包时被替换成本 APK **实际的** applicationId。用 BuildConfig 常量在改名/后缀
+    // 场景下会拼出一个没有 provider 声明的 authority，getUriForFile 直接抛
+    // IllegalArgumentException（Failed to find configured root / Couldn't find meta-data），
+    // 表现成「点导出日志就闪退」。context.packageName 永远与 manifest 一致。
+    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+}.getOrNull()
 
 

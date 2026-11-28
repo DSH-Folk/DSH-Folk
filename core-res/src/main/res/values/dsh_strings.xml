@@ -37,6 +37,7 @@
     <string name="dsh_copy_log">Copy log</string>
     <string name="dsh_log_copied">Log copied</string>
     <string name="dsh_export_log">Export log</string>
+    <string name="dsh_log_export_failed">Could not export the log (the cache directory is not writable, or the file-sharing provider is unavailable)</string>
     <string name="dsh_open_webui">Open Web UI</string>
     <!-- 内置 WebUI 容器 -->
     <string name="dsh_webui_reload">Reload</string>
@@ -822,6 +823,8 @@ This overwrites settings files and uninstalls plugins the snapshot does not cont
     <string name="dsh_port_change_auto">Pick a free port</string>
     <string name="dsh_port_change_manual">Specify manually</string>
     <string name="dsh_port_force">Use anyway</string>
+    <string name="dsh_port_release">Free the port</string>
+    <string name="dsh_port_release_failed">Could not free port %1$d: the process holding it did not exit. Pick a different port, or stop the service from Settings and handle it manually.</string>
 
     <!-- 局域网访问 -->
     <string name="dsh_lan_title">LAN access</string>
@@ -1366,7 +1369,9 @@ This overwrites settings files and uninstalls plugins the snapshot does not cont
     <string name="dsh_log_ready">Service is ready: http://127.0.0.1:%1$d/</string>
     <string name="dsh_log_token_waiting">Waiting for the WebUI authentication token (the server listens before the token line is printed)</string>
     <string name="dsh_log_token_captured">WebUI authentication token captured (%1$d chars)</string>
-    <string name="dsh_log_token_timeout">No WebUI authentication token after %1$ds; continuing with a plain URL — opening the WebUI may ask you to authenticate again</string>
+    <string name="dsh_log_token_timeout">No WebUI authentication token after %1$ds — this startup was aborted (a token-less address is never handed out)</string>
+    <string name="dsh_err_token_timeout">Startup failed: no WebUI authentication token within %1$d s. dsh prints the tokenised address only after the plugin tree finishes loading, so a missing line usually means the plugin tree is stuck or failed to load — check the startup log above, tap Restart once, and if it keeps happening use Settings → Function → Rebuild plugin dependencies.</string>
+    <string name="dsh_err_port_taken_by_other">Startup failed: port %1$d is already taken by another process (typically a leftover dsh process, or another DSH-Folk build installed side by side). Pick a different port, or stop the process holding it first.</string>
     <string name="dsh_log_switched_to_proot">Switched back to proot — please start the service again</string>
     <string name="dsh_log_plugin_stage_failure">The failure happened while loading the plugin tree, unrelated to the container runtime; keeping proroot</string>
     <string name="dsh_log_proroot_failed">proroot failed to start (%1$s), automatically switched back to proot</string>
@@ -1375,7 +1380,7 @@ This overwrites settings files and uninstalls plugins the snapshot does not cont
     <string name="dsh_log_arch_mismatch_redownload">The installed runtime does not match this device, downloading the correct one…</string>
     <string name="dsh_log_node_machine">node in the rootfs is e_machine=%1$d, this device needs %2$d</string>
     <string name="dsh_log_retry_with_proot">Retrying with proot…</string>
-    <string name="dsh_log_port_busy">Port %1$d is already in use, waiting for you to choose (change port / pick one / use it anyway)</string>
+    <string name="dsh_log_port_busy">Port %1$d is already in use (typically a leftover process, or another DSH-Folk build installed side by side); waiting for you to choose (change port / pick one / use it anyway)</string>
     <string name="dsh_log_bridge_up">Bridge started: dsh-fs (root /sdcard) and dsh-native are available inside the container</string>
     <string name="dsh_log_bridge_failed">Bridge failed to start: %1$s</string>
     <string name="dsh_log_speedtest_start">Measuring download sources…</string>

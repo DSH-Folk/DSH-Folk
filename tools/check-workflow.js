@@ -294,8 +294,8 @@ console.log("\u2500 #8b 退出码不靠猜（#12a）+ 取消终态严格是 canc
   ok(/printf/.test(SRC.engine) && /RC_SENTINEL_PREFIX/.test(SRC.engine), "哨兵把退出码打进输出流");
   ok(/"\\n__RC=/.test(SRC.engine), "哨兵脚本前置换行（防注释吞行）");
   // 哨兵行必须被剥掉：留着会污染 outputTail，下游 extract / 判断节点会读到宿主注入的那一行。
-  // 剥离必须**真的生效**：判据落在「解析成功后 return@forEach」这一段上，
-  // 只看"出现过 startsWith 和 return@forEach"是能被空壳代码骗过去的（改 if(false) 也照样通过）。
+  // 判据落在「解析成功后 return@forEach」这一段上：只看"出现过 startsWith 和 return@forEach"
+  // 能被空壳代码骗过去（改成 if (false) 也照样通过，实测确认过）。
   const stripFrom = SRC.engine.indexOf("val rc = if (trimmed.startsWith(RC_SENTINEL_PREFIX))");
   const stripTo = SRC.engine.indexOf("synchronized(sb) {", stripFrom);
   const strip = stripFrom > 0 && stripTo > stripFrom ? SRC.engine.slice(stripFrom, stripTo) : "";

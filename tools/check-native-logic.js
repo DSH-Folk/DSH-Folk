@@ -432,6 +432,116 @@ ok(SRC.rt.includes("dsh_log_bundle_unresolvable_user"),
   ok(waitBody.includes("serverProcess?.isAlive != false"), "进程死了就不等了（超时日志会盖掉真正的失败原因）");
   ok(/logInfo\((?:Core)?R\.string\.dsh_log_token_captured, token\.length\)/.test(waitBody),
     "日志只记 token 长度，不记 token 本身");
+
+  // ── 等不到 token 必须是**失败**，不能退回无 token 的裸地址 ──
+  //
+  // 旧行为：超时就按裸地址继续，界面显示「运行中」，用户点开撞认证墙（bad_token）。
+  // 那是把一个已知会失败的状态当成成功上报 —— 错误信息与真实原因完全对不上。
+  // 这条断言盯的是「超时之后有没有把 phase 写成 ERROR」，只看日志文案抓不住回归
+  // （把 `_state.update { ERROR }` 删掉、只留一行 appendLog，文案照样在）。
+  ok(/private suspend fun awaitWebToken\(\): Boolean/.test(SRC.rt),
+    "awaitWebToken 返回 Boolean（调用方必须能知道「没等到」并中止）");
+  ok(waitBody.includes("dsh_err_token_timeout"),
+    "超时报的是可操作文案（dsh_err_token_timeout 写明下一步），不是「按无 token 继续」");
+  // 断言必须**定位到那一段**再判，不能全函数扫 "phase = DshPhase.ERROR"：
+  // awaitWebToken 里还有「进程已退出」那一支也写 ERROR，全函数扫的话把超时那一支的
+  // 状态更新删掉照样绿 —— 注入验证时确实绿了，所以这里改成从错误文案切到最后。
+  const tokenTimeoutAt = waitBody.indexOf("dsh_err_token_timeout");
+  const tokenTimeoutTail = tokenTimeoutAt > 0 ? waitBody.slice(tokenTimeoutAt) : "";
+  ok(tokenTimeoutTail.includes("phase = DshPhase.ERROR"),
+    "超时那一段会把 phase 置为 ERROR（只写一行日志而状态仍是 RUNNING = 界面显示「运行中」但地址没 token）");
+  ok(!/按不带 token 的地址继续/.test(SRC.rt) && !/continuing with a plain URL/.test(SRC.rt),
+    "「按无 token 继续」的兜底已彻底移除（残留注释或文案都算没改干净）");
+  // 调用点：拿到 false 必须 return，否则下面照样会把 phase 写成 RUNNING
+  ok(/if \(!awaitWebToken\(\)\) return/.test(readyBody),
+    "就绪判定里 awaitWebToken() 的结果被检查（不看返回值 = 等于没改）");
+}
+
+// ── 端口被占用：EADDRINUSE 必须在启动期被识别并中止 ─────────────────────────
+//
+// 为什么单列一段：EADDRINUSE 时 dsh **进程还活着**（CLI 层没崩，只是 webserver 绑不上），
+// 而端口上监听的是**别人**的进程 —— isPortInUse + httpResponds 都会返回 true，
+// 于是就绪判定会把别人的服务当成自己的。这条错法在真机上的表现是
+// 「首页显示运行中，点开是别人的页面 / 连不上」，而日志里什么都没有。
+{
+  const rt = SRC.rt;
+  ok(/private var portBindFailed/.test(rt), "有「端口绑定失败」标志（进程活着但绑不上端口，别的那两条判据都看不见）");
+  ok(/EADDRINUSE/.test(rt), "识别 EADDRINUSE 这一行");
+  // 解析点必须在 forwardOutput 里（日志流的唯一入口），别处拿不到子进程输出
+  const fwd = rt.slice(rt.indexOf("private fun forwardOutput"), rt.indexOf("private fun httpResponds"));
+  ok(fwd.includes("portBindFailed = true"), "在 forwardOutput 里把标志置上（那里是子进程输出的唯一入口）");
+  // 每轮启动要清零：上一轮的失败不能把这一轮判死
+  const startBody2 = rt.slice(rt.indexOf("override fun startServer()"), rt.indexOf("private fun forwardOutput"));
+  ok(/portBindFailed = false/.test(startBody2), "每次 startServer 先把标志清零（否则换完端口的新启动会被上一轮判死）");
+  // 判定必须排在就绪判定**之前**：排后面就等于没判
+  const readyBody2 = rt.slice(rt.indexOf("private suspend fun awaitReady"), rt.indexOf("private suspend fun awaitWebToken"));
+  const portAt = readyBody2.indexOf("if (portBindFailed)");
+  const readyAt = readyBody2.indexOf("if (readyOk && isPortInUse");
+  ok(portAt > 0 && readyAt > portAt,
+    "portBindFailed 判定在就绪判定之前（排后面 = 先把别人的服务当成自己的，再也没机会判）");
+  ok(/dsh_err_port_taken_by_other/.test(rt),
+    "报错文案点名成因（残留进程 / 共存版）并给下一步，而不是一句「启动超时」");
+  // 那个活着但没用的进程必须收掉，否则 startServer 的 isAlive 守卫会把它当成「已有人在启动」
+  ok(/if \(portBindFailed\) \{[\s\S]{0,700}?stopServer\(\)/.test(readyBody2),
+    "端口绑定失败时停掉那个空转的进程（不然换完端口再点启动会被 isAlive 守卫挡回）");
+  // 等 token 的循环也要认它，否则会对着别人的端口空等满 TOKEN_WAIT_MS
+  const waitBody2 = rt.slice(rt.indexOf("private suspend fun awaitWebToken"), rt.indexOf("private fun httpResponds"));
+  // 同样要定位到 while 的**条件**上：正文里另有 `portBindFailed &&`（上报分支），
+  // 只查 "出现 portBindFailed" 会被它满足，把条件里那一条删掉仍然绿（注入验证时绿过）。
+  const waitLoop = (waitBody2.match(/while \([\s\S]*?\) \{/) || [""])[0];
+  ok(waitLoop.includes("!portBindFailed"),
+    "等 token 的 while 条件里认这个标志（否则会对着别人的端口空等 90s，报错原因还是错的）");
+}
+
+// ── 端口占用：预检 + 「释放旧进程」 ─────────────────────────────────────────────
+//
+// #5 要求「占用则阻断并提示 + 提供释放/换端口」。三条判据各自都会**静默**失效：
+//   1. 预检不在启动前 → 白白拉起一个注定绑不上端口的进程，然后等满 180s；
+//   2. 释放功能没接上 UI → 用户只看到「换端口」，残留进程一直占着内存（做了一半）；
+//   3. 释放复用不到 stopServer 的那套 pgrep+哨兵 → 两份正则漂了之后，同一进程在
+//      「停止服务」与「释放占用」两处会得到不同结论（proot 不隔离 PID，少一个哨兵
+//      就会把清理命令自己杀掉，只在真机上以「杀不掉」的形式出现）。
+{
+  const rt = SRC.rt;
+  const port = read("app/src/main/java/me/bmax/apatch/dsh/DshPortConfig.kt");
+  const home = read("app/src/main/java/me/bmax/apatch/ui/screen/HomeDsh.kt");
+  const portCode = code(port);
+  const homeCode = code(home);
+
+  // 1. 预检必须挂在 bootstrap（引导入口）上，且要在拉起进程之前
+  ok(/if \(checkPortConflict\(\)\) return@withLock/.test(code(rt)),
+    "bootstrap 在拉起进程之前做端口预检（不做的话会白起一个绑不上端口的进程再等满 180s）");
+  // 2. 释放：实现复用 DshRuntime 的那一份，不另写正则
+  ok(/fun releaseOccupant\(\): Boolean/.test(portCode), "DshPortConfig 有 releaseOccupant()");
+  ok(/DshRuntime\.releaseWebProcesses\(\)/.test(portCode),
+    "释放复用 DshRuntime.releaseWebProcesses()（别处再抄一份 pgrep+哨兵必然漂）");
+  ok(!/pgrep/.test(portCode),
+    "DshPortConfig 里没有第二份 pgrep 正则（两份迟早漂，而 proot 不隔离 PID 时漂了就是杀不掉/杀错）");
+  ok(/internal fun releaseWebProcesses\(\)/.test(code(rt)) &&
+    /pgrep -f 'bin\.js web'/.test(rt) && /DSHFOLK_STOP_SENTINEL/.test(rt),
+    "releaseWebProcesses 就是 stopServer 那套（pgrep bin.js web + 哨兵跳过自己）");
+  // stopServer 不能跟着等端口回收：它可能在 HarnessService.onDestroy 的主线程上被调，
+  // 多等 1.5 秒（5 × 300ms）就是 ANR 风险。这条把「两者共用一份命令、但不共用等待」钉住。
+  ok(/fun stopServer\(\) \{\s*\n\s*\/\/[^\n]*\n\s*killWebProcesses\(\)/.test(code(rt)) ||
+    /fun stopServer\(\) \{\s*\n\s*killWebProcesses\(\)/.test(code(rt)),
+    "stopServer 走 killWebProcesses（不等端口回收），别在主线程上睡 1.5 秒");
+  ok(/if \(DshRuntime\.releaseWebProcesses\(\)\) \{[\s\S]{0,200}?portConflict = false/.test(portCode),
+    "释放成功才清 portConflict 并重跑引导");
+  // 必须切到**这个函数的函数体**再判：函数开头那句 `if (!K.ready) return false`
+  // 会让「扫到文件末尾」的写法永远为真（注入验证时确实绿了）。
+  const releaseFrom = portCode.indexOf("fun releaseOccupant");
+  const releaseNext = portCode.indexOf("\n    fun ", releaseFrom + 10);
+  const releaseBody = releaseFrom > 0
+    ? portCode.slice(releaseFrom, releaseNext > releaseFrom ? releaseNext : undefined)
+    : "";
+  ok(releaseBody.length > 0 && /return false/.test(releaseBody.slice(releaseBody.indexOf("releaseWebProcesses"))),
+    "释放失败返回 false（不能假装成功就 bootstrap —— 那会立刻再撞一次冲突）");
+  // 3. UI：按钮存在、失败有反馈
+  ok(/onRelease: \(\) -> Unit/.test(homeCode), "PortConflictDialog 收 onRelease 回调");
+  ok(/R\.string\.dsh_port_release\b/.test(homeCode), "对话框上有「释放旧进程」按钮");
+  ok(/dsh_port_release_failed/.test(homeCode),
+    "释放失败会提示（静默失败 = 用户点一下什么都没发生，与按钮坏了无法区分）");
+  ok(/DshPortConfig\.releaseOccupant\(\)/.test(homeCode), "按钮真的调用 releaseOccupant()");
 }
 
 

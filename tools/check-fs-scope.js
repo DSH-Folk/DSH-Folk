@@ -338,6 +338,42 @@ function fsScopeBranchBody(src, header) {
     "文档提供器仍在（同 DSHA 的方案：一个窄 provider 给文件管理器浏览数据目录）");
 }
 
+// ── provider authority 必须取**运行时包名**，不能是 BuildConfig.APPLICATION_ID ──
+//
+// 缺陷（共存版）：manifest 里三个 provider 都声明成 `${applicationId}.xxx` —— 打包时被
+// 替换成**本 APK 实际的** applicationId。而代码里用 BuildConfig.APPLICATION_ID 拼出来的
+// 字符串在「正式版 + debug 版同装」时指向另一个 APK 的 authority：
+//   · FileProvider.getUriForFile 直接抛 IllegalArgumentException（点导出日志 → 闪退）；
+//   · DocumentsContract 的授权落在一个没有 provider 声明的 authority 上（授权了却看不见）。
+// 判据落在**代码**上（剥注释），因为 KDoc 里会写「不要用 BuildConfig.APPLICATION_ID」。
+{
+  const PROVIDERS = [
+    ["app/src/main/java/me/bmax/apatch/ui/screen/DshHomeShared.kt", "fileprovider"],
+    ["app/src/main/java/me/bmax/apatch/ui/screen/settings/GeneralSettings.kt", "fileprovider"],
+    ["app/src/main/java/me/bmax/apatch/util/DshDocsAccess.kt", "documents"],
+    ["app/src/main/java/me/bmax/apatch/ui/screen/settings/FunctionSettings.kt", "documents"],
+  ];
+  let authorityBad = 0;
+  for (const [rel, suffix] of PROVIDERS) {
+    const src = code(read(rel));
+    if (/BuildConfig\.APPLICATION_ID/.test(src)) {
+      console.log("      " + rel + ": 仍在用 BuildConfig.APPLICATION_ID 拼 authority");
+      authorityBad++;
+    }
+    // 必须真的用 context.packageName（或 ctx.packageName）拼
+    if (!new RegExp("\\b(?:context|ctx)\\.packageName\\}\\." + suffix).test(src)) {
+      console.log("      " + rel + ": 没有用 (context|ctx).packageName 拼 ." + suffix);
+      authorityBad++;
+    }
+  }
+  ok(authorityBad === 0,
+    "四处 provider authority 全部取运行时包名（BuildConfig.APPLICATION_ID 在共存版下会失配）");
+  // manifest 侧保持 ${applicationId}：两者必须指向同一个值，改任何一边都会重新失配
+  const mf = read("app/src/main/AndroidManifest.xml");
+  ok((mf.match(/android:authorities="\$\{applicationId\}\.[a-z]+"/g) || []).length === 3,
+    "manifest 里三个 provider 仍用 ${applicationId} 占位符（与代码里的 packageName 是同一个值）");
+}
+
 // ── 任务 3：挂载映射的目录选择改用**系统文件选择器**（ACTION_OPEN_DOCUMENT_TREE） ──
 //
 // 页内那个只能翻 /sdcard 的浏览器不再是唯一入口：系统文件、MT 管理器、别的 SAF 提供器都能

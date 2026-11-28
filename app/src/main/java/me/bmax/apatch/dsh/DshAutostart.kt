@@ -267,7 +267,9 @@ object DshAutostart {
         ctx.assets.open(SCRIPT_ASSET).use { it.readBytes().toString(StandardCharsets.UTF_8) }
             .replace("__PKG__", ctx.packageName)
             .replace("__SERVICE__", HarnessService::class.java.name)
-            .replace("__ACTION__", HarnessService.ACTION_AUTOSTART)
+            // action 按**本 APK 的包名**拼（见 HarnessService.actionAutostart）：写死字面量
+            // 会让 debug 版自启动时去拉正式版那个 action，两版同装时直接错位。
+            .replace("__ACTION__", HarnessService.actionAutostart(ctx))
             .replace("__REV__", SCRIPT_REV.toString())
     }.onFailure { Log.w(TAG, "读取自启脚本模板失败: ${it.message}") }.getOrNull()
 
