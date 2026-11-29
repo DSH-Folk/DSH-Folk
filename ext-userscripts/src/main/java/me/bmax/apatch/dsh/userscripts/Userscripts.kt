@@ -1,5 +1,6 @@
 package me.bmax.apatch.dsh.userscripts
 
+import me.bmax.apatch.dsh.ext.ExtLog
 import me.bmax.apatch.dsh.ext.ExtensionHookRegistry
 
 import android.content.Context
@@ -53,6 +54,43 @@ object Userscripts {
         val matches: List<String> = emptyList(),
         /** `@exclude`：命中就不跑（空 = 不排除）。 */
         val excludes: List<String> = emptyList(),
+        /**
+         * 声明了哪些 `@grant`（规范名，如 `GM_setValue`）。
+         *
+         * **与「没写 @grant」不是同一件事**：本字段为空时，还要看 [grantNone] 才知道是哪种。
+         * 只用「集合是否为空」区分不了这两者 —— 那正是这一版之前的坑，见 [grantNone]。
+         */
+        val grants: Set<String> = emptySet(),
+        /**
+         * 显式声明了 `@grant none`：**一个 GM 能力都不给**。
+         *
+         * ## 为什么必须单独一个布尔位
+         *
+         * `@grant none` 与「根本没写 `@grant`」在字符串层面都是「没有 grant 列表」，
+         * 但语义**正好相反**：
+         *  - `@grant none` = 明确要求「我是纯页面脚本，别给我任何特权」——必须严格遵守，
+         *    给了就是安全语义错误（用户明确拒绝了特权）；
+         *  - 没写 `@grant` = 历史脚本（占存量多数），按 Tampermonkey 的严格语义会让它们
+         *    集体失效，而用户看到的只是「我的脚本突然不工作了」。
+         *
+         * 所以用 `grants.isEmpty() && !grantNone` 表示「未声明」，走兼容模式（全给 + 记一条日志）。
+         * 三态判据见 [grantedCaps]。
+         */
+        val grantNone: Boolean = false,
+        /**
+         * `@require`：脚本依赖的外部 JS，按声明顺序拼接在脚本体**之前**执行。
+         *
+         * 存的是**原始 URL**（可能带 `?ver=` 之类的查询串）；缓存文件名用 [requireKey] 归一。
+         */
+        val requires: List<String> = emptyList(),
+        /**
+         * `@resource`：脚本用的静态资源（图片、CSS、JSON 之类），通过
+         * `GM_getResourceText` / `GM_getResourceURL` 取。
+         *
+         * 与 [requires] 的区别：require 是**代码**（会执行），resource 是**数据**
+         * （只存不跑）。所以两者的缓存与注入路径都不同。
+         */
+        val resources: List<String> = emptyList(),
     )
 
     /** 管理页要显示的一条（文件即"已安装"，[enabled] 来自 prefs）。 */
@@ -188,6 +226,19 @@ object Userscripts {
             true
         }.getOrDefault(false)
         if (!wrote) return null
+        // ── 预抓 @require ──
+        //
+        // **必须在这里抓**：注入发生在 document-start，回调是同步的，
+        // 那时不可能发网络请求。install 是脚本进入系统的唯一入口，
+        // 也是唯一有网络上下文、且用户正在等一个明确结果的时机。
+        // 详见 [UserscriptRequire] 的类注释。
+        //
+        // 抓失败不阻断安装：一个次要依赖挂掉不该连累主脚本装不上，
+        // 脚本自己通常有能力检测依赖缺失（typeof jQuery === "undefined"）。
+        if (meta.requires.isNotEmpty()) {
+            runCatching { UserscriptRequire.fetchAll(ctx, meta.requires) }
+                .onFailure { ExtLog.info("[userscript] @require 预抓异常：${it.message}") }
+        }
         // setEnabled 里已经 bump 过一次；这里再 bump 是**故意**的冗余 ——
         // 信号是单调自增的，"变了"这件事重复说两次没有副作用，而漏说一次就是
         // "装完列表不刷新"。宁可重复。
@@ -366,7 +417,16 @@ object Userscripts {
                     ?: return@mapNotNull null
                 val meta = parse(text)
                 if (!applies(url, meta)) return@mapNotNull null
-                blob(s.id, text, meta)
+                // 从缓存读 @require 正文（本地文件，不碰网络）。
+                //
+                // 缓存是 install 时写的（见那里的说明）。读不到就跳过那一条 ——
+                // 注入是 document-start 的关键路径，为一条依赖缺失而整段不注入，
+                // 比"少一个库"糟得多。
+                val reqBodies = meta.requires.mapNotNull { raw ->
+                    val file = UserscriptRequire.cachedFile(ctx, raw)
+                    UserscriptRequire.read(ctx, file)
+                }
+                blob(s.id, text, meta, reqBodies)
             }
         // 扩展拦截点：注入前让扩展**追加或替换**脚本。
         //
@@ -395,6 +455,82 @@ object Userscripts {
             .take(40)
         val hash = Integer.toHexString(text.hashCode())
         return if (slug.isEmpty()) "userscript-$hash" else "$slug-$hash"
+    }
+
+    /**
+     * 本实现真正提供的 GM 能力（规范名，与 `@grant` 里写的一一对应）。
+     *
+     * ## 为什么是一份显式清单，而不是"注入体里有几个函数就是几个"
+     *
+     * 这份清单是 `@grant` 门控的**唯一真源**：注入时按它求交集，测试也按它断言。
+     * 如果让"注入体里写了哪些函数"隐式决定，那么新增一个函数却忘了登记 grant 名，
+     * 脚本写 `@grant GM_新能力` 就会拿到空集（能力明明有，声明了却用不了）——
+     * 这种错在静态检查里看不出来，只能靠清单对齐。
+     *
+     * 名字用**旧式 `GM_xxx`**：那是 `@grant` 里的规范写法（Tampermonkey 也认新式
+     * `GM.xxx` 形式，但旧式是两边都通的那个）。新式命名空间由 [blob] 转发到同一批实现。
+     */
+    /**
+     * 注入体里 `GM_info.version` 的值（= 本实现的版本，不是脚本的版本）。
+     *
+     * 用宿主的版本号而不是另立一个：脚本作者写 `GM_info.version` 是想知道
+     * "当前跑在哪个用户脚本宿主上"，宿主版本是最有用的那个答案。
+     * 走 KernelEnv 而不是 BuildConfig —— 本模块够不着 :app 的 BuildConfig
+     * （与 ScriptMarket 的 UA 同一条理由）。
+     */
+    private val DSH_INFO_VERSION: String
+        get() = runCatching { me.bmax.apatch.dsh.KernelEnv.appVersionName }.getOrDefault("unknown")
+
+    val GM_CAPABILITIES: Set<String> = linkedSetOf(
+        "GM_getValue",
+        "GM_setValue",
+        "GM_deleteValue",
+        "GM_addStyle",
+        "GM_log",
+        "GM_notification",
+        // 跨站请求。走原生桥（JS 侧 fetch 受同源限制、绕不了 CORS，等于没做）。
+        //
+        // 这是**最危险的一个能力**：它让页面脚本能代理任意公网请求。
+        // 白名单与重定向校验在**宿主侧**（DshWebUiActivity 的 UserscriptBridge），
+        // 不在这里 —— 注入体里的 JS 校验随手就能绕过，必须由 Java 侧把关。
+        "GM_xmlhttpRequest",
+        // unsafeWindow 是**特权**（TM 里要显式 @grant 才有）：它给的是页面上下文。
+        // 我们这边脚本本来就跑在 page context，所以它的值恒等于 window —— 但"给不给"
+        // 仍按 grant 判，否则 @grant none 的脚本会拿到一个它明确拒绝的东西。
+        "unsafeWindow",
+        // 注意 GM_info **不在**这份清单里：TM 的语义是「元数据，不需要授权」，
+        // @grant none 的脚本照样能读它。把它列进来会让 @grant none 的脚本读不到
+        // 自己的名字/版本，那是与 TM 不一致的静默偏差。
+    )
+
+    /**
+     * 这个脚本实际能拿到哪些能力 —— `@grant` 的**三态**判据。
+     *
+     * | `@grant` 写法 | 结果 | 理由 |
+     * |---|---|---|
+     * | `@grant none` | **空集** | 用户明确拒绝特权，给了就是安全语义错误 |
+     * | 没写 `@grant` | **全部** | 历史脚本占存量多数；严格处理会让它们集体静默失效 |
+     * | 写了若干条 | **声明的那些**（与 [GM_CAPABILITIES] 求交） | 标准 Tampermonkey 语义 |
+     *
+     * ## 为什么"没写"要宽松
+     *
+     * 这不是偷懒。存量脚本多数没写 `@grant` 却用了 `GM_setValue`；按严格语义它们会在
+     * 更新后**集体失效**，而用户看到的只是"我的脚本突然不工作了" —— 这种回归比"能力给多了"
+     * 难查得多。兼容模式会记一条日志（见 [blob] 里的 `compat` 分支），给出将来收紧的依据。
+     *
+     * ## 为什么与 [GM_CAPABILITIES] 求交，而不是原样返回声明
+     *
+     * 脚本可能声明一个我们**没有**的能力（如 `GM_download`，尚未实现）。原样返回会让
+     * 注入体试图定义它、从而抛错；求交之后，声明了但没有的条目被安静忽略 —— 脚本拿不到它，
+     * 但也不会因此崩掉整个注入。
+     *
+     * 保留大小写敏感性：`@grant GM_setValue` 是规范写法，写成 `gm_setvalue` 不算数
+     * （Tampermonkey 也不认，而且这里静默纠正会掩盖脚本自己的笔误）。
+     */
+    fun grantedCaps(meta: Meta): Set<String> = when {
+        meta.grantNone -> emptySet()
+        meta.grants.isEmpty() -> GM_CAPABILITIES
+        else -> meta.grants.intersect(GM_CAPABILITIES)
     }
 
     /**
@@ -434,6 +570,28 @@ object Userscripts {
             "document-idle", "idle" -> "idle"
             else -> "end"
         }
+        // -- @grant: 三态（none / 未声明 / 声明了若干）------------------------
+        //
+        // 注意 key 已 lowercase，所以这里取 "grant"；但**值**要保留原样大小写 --
+        // GM_setValue 与 gm_setvalue 不是同一个能力名（见 grantedCaps 的说明）。
+        val grantValues = out["grant"].orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        // @grant none 是显式拒绝特权，必须单独记下来：它与「根本没写 @grant」
+        // 在集合层面都是空，但语义相反（见 Meta.grantNone 的 KDoc）。
+        // 只认**单独**的 none：`@grant none GM_setValue` 这种混写不是油猴的合法写法，
+        // 但出现了就按「声明了 GM_setValue」处理（宽松方向），而不是当成 none 把能力全砍掉。
+        val grantNone = grantValues.size == 1 && grantValues[0].equals("none", ignoreCase = true)
+        val grants = grantValues
+            .filterNot { it.equals("none", ignoreCase = true) }
+            .toSet()
+
+        // -- @require / @resource ---------------------------------------------
+        //
+        // 两者都可**多条**，所以拿全列表而不是 first()。
+        // 顺序必须保持：@require 按声明顺序依次执行，jQuery 插件依赖 jQuery 在前，
+        // 打乱就是 ReferenceError。
+        val requires = out["require"].orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        val resources = out["resource"].orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+
         return Meta(
             title = first("name").ifBlank { first("title") },
             version = first("version"),
@@ -441,6 +599,10 @@ object Userscripts {
             runAt = runAt,
             matches = include,
             excludes = exclude,
+            grants = grants,
+            grantNone = grantNone,
+            requires = requires,
+            resources = resources,
         )
     }
 
@@ -483,7 +645,38 @@ object Userscripts {
      * internal 而不是 private：应用内置的那几段（见 [WebScripts]）走**同一个包装**，
      * 于是「一段一个脚本、互不牵连」这条性质对内置同样成立，也只有一处实现。
      */
-    fun blob(id: String, code: String, meta: Meta): String = """
+    /**
+     * @param requires 已抓到本地的 `@require` 正文，按声明顺序。
+     *   由调用方（[injections]）从 [UserscriptRequire] 的缓存里读出后传入 ——
+     *   `blob` 本身不碰磁盘、不发网络，它只负责把代码拼成一段。
+     */
+    fun blob(id: String, code: String, meta: Meta, requires: List<String> = emptyList()): String {
+        // 按 @grant 三态算出这个脚本能拿到的能力（见 grantedCaps）。
+        // 注入体是**每脚本独立生成**的，所以这里可以直接把"给不给"烘进代码里 ——
+        // 而不是在运行期再判一次（那样脚本能改到判定依据）。
+        val caps = grantedCaps(meta)
+        // 兼容模式：完全没写 @grant 的老脚本，全给 + 记一条日志。
+        // 日志走宿主日志（不是页面 console），这样它在 dsh.log 里能查到 ——
+        // 将来要收紧语义时，这份日志就是"哪些脚本会受影响"的清单。
+        if (!meta.grantNone && meta.grants.isEmpty()) {
+            ExtLog.info(
+                "[userscript] " + meta.title.ifBlank { id } +
+                    " 未声明 @grant，按兼容模式给全部能力（将来会收紧）",
+            )
+        }
+        val has = { cap: String -> cap in caps }
+        //
+        // @require 的拼接结果预先算好，作为**一个**模板占位符插入。
+        //
+        // 为什么不在模板里直接写 `requires.joinToString(...) { ... }`：
+        // 那段表达式里含换行与引号，嵌在 raw string 的 `${}` 里既难读，
+        // 也会让门禁的模板还原器无法处理（它按"占位符替换"工作，不是解释 Kotlin）。
+        // 算好再插，两边都简单。
+        val requireCode = requires.mapIndexed { i, body ->
+            val indented = body.lines().joinToString("\n") { line -> "    " + line }
+            "  try { // @require #" + (i + 1) + "\n" + indented + "\n  } catch (e) { warn(e); }"
+        }.joinToString("\n")
+        return """
 (function(){
   var NS = ${js(id)};
   var NAME = ${js(meta.title.ifBlank { id })};
@@ -492,20 +685,31 @@ object Userscripts {
   function warn(e){ try { console.warn("[userscript] " + NAME, e); } catch (_) {} }
   var S = window.__dshFolkGM || (window.__dshFolkGM = {});
   function K(k){ return "dshFolk.gm." + NS + "." + k; }
+${if (has("GM_getValue")) """
   function GM_getValue(k, d){
     try { var v = window.localStorage.getItem(K(k)); return (v === null) ? d : JSON.parse(v); }
     catch (e) { return d; }
   }
+""" else ""}
+${if (has("GM_setValue")) """
   function GM_setValue(k, v){ try { window.localStorage.setItem(K(k), JSON.stringify(v)); } catch (e) {} }
+""" else ""}
+${if (has("GM_deleteValue")) """
   function GM_deleteValue(k){ try { window.localStorage.removeItem(K(k)); } catch (e) {} }
+""" else ""}
+${if (has("GM_addStyle")) """
   function GM_addStyle(css){
     var s = document.createElement("style"); s.textContent = String(css);
     (document.head || document.documentElement).appendChild(s); return s;
   }
+""" else ""}
+${if (has("GM_log")) """
   function GM_log(){
     try { console.log.apply(console, ["[userscript] " + NAME].concat(Array.prototype.slice.call(arguments))); }
     catch (e) {}
   }
+""" else ""}
+${if (has("GM_notification")) """
   function GM_notification(a, b){
     var text = (a && typeof a === "object") ? String(a.text || "") : String(a);
     var title = (a && typeof a === "object") ? String(a.title || "") : String(b || "");
@@ -514,17 +718,157 @@ object Userscripts {
       else console.log("[userscript] " + (title ? title + ": " : "") + text);
     } catch (e) { warn(e); }
   }
-  var GM_info = { script: { name: NAME, version: ${js(meta.version)} } };
+""" else ""}
+${if (has("GM_xmlhttpRequest")) """
+  // ── GM_xmlhttpRequest：跨站请求 ─────────────────────────────────────────
+  //
+  // ## 为什么必须走原生桥
+  //
+  // 页面里的 fetch/XHR 受同源策略约束，绕不了 CORS —— 用它实现 GM_xmlhttpRequest
+  // 等于什么都没做（脚本请求第三方 API 仍然被浏览器拦）。只有宿主的 Java 侧发请求
+  // 才能真正跨站。所以这里把请求交给 DshFolkFetch 桥，拿回结果再回调脚本。
+  //
+  // ## 安全边界不在这一层
+  //
+  // 这段 JS 跑在页面里，**任何**校验都能被脚本改掉（它跟脚本共享同一个 window）。
+  // 白名单、重定向检查、回环拒绝全部在 Java 侧做 —— 这里只是转发。
+  // 别在这里加"看起来像防护"的判断，那只会给人虚假的安全感。
+  //
+  // ## 回调风格对齐 Tampermonkey
+  //
+  // TM 的 GM_xmlhttpRequest 是回调式（onload/onerror/ontimeout），不是 Promise。
+  // 现代脚本常把它包成 Promise 用，但**原语必须是回调式** —— 改成 Promise 会让
+  // 直接用 onload 的老脚本失效。所以这里保持回调式，另在 GM.* 里给 Promise 版。
+  function GM_xmlhttpRequest(details){
+    var d = details || {};
+    var id = "x" + (++__dshReqSeq);
+    var done = false;
+    function finish(fn, arg){
+      if (done) return; done = true;
+      try { if (typeof fn === "function") fn(arg); } catch (e) { warn(e); }
+    }
+    var bridge = window.DshFolkFetch;
+    if (!bridge || !bridge.request) {
+      // 桥不在（外站页、或浏览器模式下被摘掉了）—— 这是**预期**情况，不是 bug。
+      finish(d.onerror, { error: "no-bridge", readyState: 0, status: 0 });
+      return { abort: function(){} };
+    }
+    try {
+      bridge.request(
+        id,
+        String(d.method || "GET").toUpperCase(),
+        String(d.url || ""),
+        d.headers ? JSON.stringify(d.headers) : "",
+        d.data === undefined || d.data === null ? "" : String(d.data),
+        Number(d.timeout || 0)
+      );
+    } catch (e) {
+      finish(d.onerror, { error: String(e && e.message || e), readyState: 0, status: 0 });
+      return { abort: function(){} };
+    }
+    // 桥把结果回调到 __dshFetchDone(id, ok, status, body, err)
+    __dshPending[id] = {
+      onload: d.onload, onerror: d.onerror, ontimeout: d.ontimeout,
+      onabort: d.onabort, onprogress: d.onprogress
+    };
+    return {
+      abort: function(){
+        if (done) return;
+        try { if (bridge.abort) bridge.abort(id); } catch (e) {}
+        var p = __dshPending[id]; delete __dshPending[id];
+        finish(p && p.onabort, { readyState: 0, status: 0 });
+      }
+    };
+  }
+  var __dshReqSeq = 0;
+  var __dshPending = {};
+  // 桥回调入口：Java 侧通过 evaluateJavascript 调它。
+  window.__dshFetchDone = function(id, ok, status, body, err){
+    var p = __dshPending[id];
+    if (!p) return;
+    delete __dshPending[id];
+    var res = { readyState: 4, status: Number(status) || 0, responseText: body == null ? "" : String(body) };
+    if (ok) { try { if (typeof p.onload === "function") p.onload(res); } catch (e) { warn(e); } }
+    else if (err === "timeout") { try { if (typeof p.ontimeout === "function") p.ontimeout(res); } catch (e) { warn(e); } }
+    else { try { if (typeof p.onerror === "function") p.onerror(res); } catch (e) { warn(e); } }
+  };
+""" else ""}
+  // GM_info 是**元数据**，不受 @grant 门控（与 Tampermonkey 一致：@grant none 的脚本
+  // 照样能读自己的名字/版本）。形状对齐 TM：script / scriptHandler / version 三处常用。
+  var GM_info = {
+    scriptHandler: "DSH-Folk",
+    version: ${js(DSH_INFO_VERSION)},
+    script: { name: NAME, version: ${js(meta.version)}, description: ${js(meta.description)}, namespace: NS }
+  };
+  // ── 新式 GM.* 命名空间 ────────────────────────────────────────────────
+  //
+  // 只做**转发**，不写第二份实现：每个方法内部调同名的旧式 GM_xxx。
+  // 两条纪律：
+  //  1. **一律返回 Promise**。旧式是同步的，而 GM.getValue 在现代脚本里写作
+  //     `await GM.getValue(...)`；直接挂同一个函数的话，await 一个非 Promise 值
+  //     虽然不抛，但语义错了（拿不到 rejection 语义），而 .then() 会直接崩。
+  //  2. **没授予的能力不挂上去**。脚本 `typeof GM.setValue === "undefined"`
+  //     应当是 true —— 这是 @grant 门控可被脚本自己观测到的唯一方式。
+  var GM = {};
+${if (has("GM_getValue")) """
+  GM.getValue = function(k, d){ return Promise.resolve(GM_getValue(k, d)); };
+""" else ""}
+${if (has("GM_setValue")) """
+  GM.setValue = function(k, v){ GM_setValue(k, v); return Promise.resolve(); };
+""" else ""}
+${if (has("GM_deleteValue")) """
+  GM.deleteValue = function(k){ GM_deleteValue(k); return Promise.resolve(); };
+""" else ""}
+${if (has("GM_addStyle")) """
+  GM.addStyle = function(css){ return Promise.resolve(GM_addStyle(css)); };
+""" else ""}
+${if (has("GM_log")) """
+  GM.log = function(){ GM_log.apply(null, arguments); return Promise.resolve(); };
+""" else ""}
+${if (has("GM_notification")) """
+  GM.notification = function(a, b){ GM_notification(a, b); return Promise.resolve(); };
+""" else ""}
+${if (has("GM_xmlhttpRequest")) """
+  // Promise 版：TM 的新式 API 返回 Promise<Response>。
+  // 内部仍走回调式原语（见上面那段说明），只是把 onload/onerror 收进 Promise。
+  GM.xmlHttpRequest = function(details){
+    return new Promise(function(resolve, reject){
+      var d = {};
+      for (var k in (details || {})) d[k] = details[k];
+      d.onload = function(r){ resolve(r); };
+      d.onerror = function(r){ reject(r); };
+      d.ontimeout = function(r){ reject(r); };
+      GM_xmlhttpRequest(d);
+    });
+  };
+""" else ""}
+  GM.info = GM_info;
+  // ── @require ──────────────────────────────────────────────────────────
+  //
+  // 依赖代码在这里执行，**早于**脚本体 —— 这是 @require 的语义。
+  // 它们与脚本体共享同一个作用域（TM 也是如此），所以 jQuery 这类库把自己挂到
+  // window 上的写法能工作；用 var 声明的全局变量也能被脚本看到。
+  //
+  // 每条单独 try 包住：一个依赖挂掉不该让后面的全都不执行 ——
+  // 那会让"少一个库"变成"整个脚本不跑"，后者难查得多。
+  //
+  // 拼接发生在**注入时**（本地文件读取），不是安装时，所以脚本更新依赖后
+  // 只要重新 install 就会用上新版本。
+${requireCode}
   function boot(){
     (function(GM, GM_getValue, GM_setValue, GM_deleteValue, GM_addStyle, GM_log,
-              GM_notification, GM_info, unsafeWindow){
+              GM_notification, GM_xmlhttpRequest, GM_info, unsafeWindow){
 ${code}
-    }).call(window, {
-      GM_getValue: GM_getValue, GM_setValue: GM_setValue, GM_deleteValue: GM_deleteValue,
-      GM_addStyle: GM_addStyle, GM_log: GM_log, GM_notification: GM_notification,
-      GM_info: GM_info
-    }, GM_getValue, GM_setValue, GM_deleteValue, GM_addStyle, GM_log, GM_notification,
-       GM_info, window);
+    }).call(window, GM,
+      typeof GM_getValue === "function" ? GM_getValue : undefined,
+      typeof GM_setValue === "function" ? GM_setValue : undefined,
+      typeof GM_deleteValue === "function" ? GM_deleteValue : undefined,
+      typeof GM_addStyle === "function" ? GM_addStyle : undefined,
+      typeof GM_log === "function" ? GM_log : undefined,
+      typeof GM_notification === "function" ? GM_notification : undefined,
+      typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : undefined,
+      GM_info,
+      ${if (has("unsafeWindow")) "window" else "undefined"});
   }
   function safely(){ try { boot(); } catch (e) { warn(e); } }
   var AT = ${js(meta.runAt)};
@@ -534,6 +878,7 @@ ${code}
   else safely();
 })();
 """.trimIndent()
+    }
 
     /** Kotlin 值 → JS 字符串字面量（`JSONObject.quote` 与 JS 的字符串转义同源）。 */
     private fun js(s: String): String = JSONObject.quote(s)

@@ -171,6 +171,9 @@ internal fun WorkflowBlueprintCanvas(
     // 画布的空白点击与拉线回调也要最新值（手势块的 key 不会因回调变化而重启）。
     val blankTapCb = rememberUpdatedState(onBlankTap)
     val wireDropCb = rememberUpdatedState(onWireDrop)
+    // 这张图能不能改。**唯一**的修改类判据 —— 拖节点、改参数、删除、复制、锁定、展开、
+    // 拉连线全走它，别处不要再各自判断一遍（分散的判据正是 #9 那个 bug 的成因）。
+    val canEdit = !readOnly
     var wireFrom by remember { mutableStateOf<String?>(null) }
     // 拉线起点那个针脚的种类（"EXEC_TRUE" / "EXEC_FALSE" / …），决定落盘时带哪个 when。
     var wireFromPin by remember { mutableStateOf("") }
@@ -231,29 +234,34 @@ internal fun WorkflowBlueprintCanvas(
             .clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.22f))
             .onGloballyPositioned { origin = it.positionInWindow() }
-            .then(
-                if (readOnly) {
-                    // 只读（预览）：只有点空白取消选中，没有平移。
-                    Modifier.pointerInput(Unit) {
-                        detectTapGestures { blankTapCb.value?.invoke() }
-                    }
-                } else {
-                    Modifier
-                        .pointerInput(UNIT_VIEWPORT_GESTURE_KEY) {
-                            // 空白处（卡片没有消费事件时才会到这里）拖 = 平移、双指 = 缩放。
-                            // 与点击助手一致：范围 0.2–2.0，超出即夹住，不报错也不回弹。
-                            detectTransformGestures { centroid, panChange, zoomChange, _ ->
-                                // 围绕手势中心缩放，并叠上这帧的平移 —— 否则手指按住的那个点会跑。
-                                viewportCb.value?.invoke(
-                                    viewportState.value.zoomAround(centroid, zoomChange, panChange),
-                                )
-                            }
-                        }
-                        .pointerInput(Unit) {
-                            detectTapGestures { blankTapCb.value?.invoke() }
-                        }
-                },
-            ),
+            // 画布手势**不区分只读与编辑** —— 缩放和平移是「看」，不是「改」。
+            //
+            // ## 这里曾经做反了
+            //
+            // 原来只读分支只留了点击，把双指缩放/平移一起禁掉；而卡片拖动那边又完全
+            // 没看 readOnly（只看了 node.locked）。结果是：**预览里挪不动图，却能拖节点**
+            // —— 恰好把「浏览」全挡住、把唯一真正会改数据的操作放开了。
+            //
+            // ## 正确的划分
+            //
+            // · 浏览（两态都保留）：缩放、平移、点空白取消选中、点节点查看；
+            // · 修改（只读态必须挡）：拖节点、拉连线、改参数、删除、复制、锁定、展开。
+            //
+            // 修改类全部走下面卡片那一层，由 `readOnly || node.locked` 判据统一挡住 ——
+            // 判据集中在一处，比在这里再分一套手势可靠。
+            .pointerInput(UNIT_VIEWPORT_GESTURE_KEY) {
+                // 空白处（卡片没有消费事件时才会到这里）拖 = 平移、双指 = 缩放。
+                // 与点击助手一致：范围 0.2–2.0，超出即夹住，不报错也不回弹。
+                detectTransformGestures { centroid, panChange, zoomChange, _ ->
+                    // 围绕手势中心缩放，并叠上这帧的平移 —— 否则手指按住的那个点会跑。
+                    viewportCb.value?.invoke(
+                        viewportState.value.zoomAround(centroid, zoomChange, panChange),
+                    )
+                }
+            }
+            .pointerInput(Unit) {
+                detectTapGestures { blankTapCb.value?.invoke() }
+            },
     ) {
         // ── 背景点阵：画在**视口层**（不受内容层变换影响）──
         //
@@ -406,21 +414,29 @@ internal fun WorkflowBlueprintCanvas(
                     selected = selectedNodeId == node.id,
                     modifier = Modifier.offset(x = pos.x.dp, y = pos.y.dp),
                     onTap = { if (!node.locked) onNodeClick?.invoke(node.id) },
-                    // 锁定的卡不接拖动（锁定 = 不能拖动，见 WorkflowNode.locked）。
+                    // ## 修改类操作在只读态必须**全部**挡住（#9）
+                    //
+                    // 曾经只有拖动的判据漏了 readOnly（只查 node.locked），于是预览里能拖节点；
+                    // 而参数/删除/复制那几个恰好因为宿主传 null 才没生效 —— 那是**巧合**，
+                    // 不是判据：谁哪天给预览传了 onNodeDelete，删除按钮就会在只读预览里活过来。
+                    //
+                    // 所以统一用一个 canEdit 判据，而不是逐个依赖「宿主没传」。
+                    // 锁定的卡本来就不接拖动（锁定 = 不能拖动，见 WorkflowNode.locked）。
                     // 绝对窗口坐标直接透传：整格位移由宿主按起点算，画布不插值、不累加。
-                    onDrag = if (node.locked) null else ({ wx: Float, wy: Float -> onNodeDrag?.invoke(node.id, wx, wy) }),
-                    onDragStart = if (node.locked) null else ({ wx: Float, wy: Float -> onNodeDragStart?.invoke(node.id, wx, wy) }),
-                    onDragEnd = if (node.locked) null else ({ onNodeDragEnd?.invoke(node.id) }),
-                    // 卡上直接改参数：只在编辑态开放（预览/详情传 null，输入框自动 disabled）。
-                    onParamChange = onNodeParamChange?.let { cb -> { key, value -> cb(node.id, key, value) } },
-                    onToggleExpand = onNodeToggleExpand?.let { { it(node.id) } },
-                    onToggleLock = onNodeToggleLock?.let { { it(node.id) } },
-                    onCopy = onNodeCopy?.let { cb -> { cb(node.id) } },
-                    onDelete = onNodeDelete?.let { cb -> { cb(node.id) } },
-                    onEdit = onNodeEdit?.let { cb -> { cb(node.id) } },
-                    deleteArmed = deleteArmedNodeId == node.id,
-                    // 入口节点不能删：删掉它整张图没有起点，定义立刻不合法（校验器也会报）。
-                    canDelete = node.type != WorkflowNodeType.TRIGGER,
+                    onDrag = if (!canEdit || node.locked) null
+                        else ({ wx: Float, wy: Float -> onNodeDrag?.invoke(node.id, wx, wy) }),
+                    onDragStart = if (!canEdit || node.locked) null
+                        else ({ wx: Float, wy: Float -> onNodeDragStart?.invoke(node.id, wx, wy) }),
+                    onDragEnd = if (!canEdit || node.locked) null
+                        else ({ onNodeDragEnd?.invoke(node.id) }),
+                    // 卡上直接改参数：只在编辑态开放。
+                    onParamChange = if (!canEdit) null
+                        else onNodeParamChange?.let { cb -> { key, value -> cb(node.id, key, value) } },
+                    onToggleExpand = if (!canEdit) null else onNodeToggleExpand?.let { { it(node.id) } },
+                    onToggleLock = if (!canEdit) null else onNodeToggleLock?.let { { it(node.id) } },
+                    onCopy = if (!canEdit) null else onNodeCopy?.let { cb -> { cb(node.id) } },
+                    onDelete = if (!canEdit) null else onNodeDelete?.let { cb -> { cb(node.id) } },
+                    onEdit = if (!canEdit) null else onNodeEdit?.let { { it(node.id) } },
                     linkedParamKeys = dataLinkedKeys[node.id].orEmpty(),
                     linkedPinIds = linkedPinIds[node.id].orEmpty(),
                     // 拖线悬停在哪颗针脚上（key 是 "<nodeId>:<pinId>"，这里只取属于本卡的那部分）。
@@ -448,7 +464,12 @@ internal fun WorkflowBlueprintCanvas(
                         putPinCoords("${node.id}:$pinId", c)
                         putPinCoords("${node.id}:$pinKind", c)
                     },
-                    onPinDrag = { pinKind, anchor, pointer ->
+                    // 拉连线 = 改数据（新增一条边），只读态必须挡住。
+                    //
+                    // 这是「第三处判据错位」：它原来也没有 readOnly 判断，
+                    // 只是因为预览没传 onWireDrop、落盘那一步恰好不生效才没暴露。
+                    // 与拖动同理 —— 靠"宿主没传"是巧合，不是判据。
+                    onPinDrag = if (!canEdit) null else { pinKind, anchor, pointer ->
                         wireFrom = node.id
                         wireFromPin = pinKind
                         wireAnchor = anchor

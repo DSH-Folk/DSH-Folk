@@ -84,6 +84,68 @@ must(pluginIdx < chrootIdx,
 must(/if \(id != "proroot" && id != "chroot"\) return false/.test(body),
   '入口判断应同时接受 proroot 与 chroot');
 
+// ---- 6. H6：安装前的空间**预警**（与兜底并存，不是替换） ----
+//
+// 背景：原来只有兜底 —— 下载前 sizeBytes*4、解压前 tarball*3，都是「已经决定要装了
+// 才发现不够」。用户点「更新运行时」后等一次 150MB 下载，再看到「空间不足」。
+//
+// 这组断言钉三件事，每一条都会**静默**失效：
+//   a. 预警存在且真的在下载之前（放在 downloadAndInstall 之后等于没预警）；
+//   b. 兜底**仍然在**（预警不能替换兜底：空间可能在预警之后被别的应用占掉）；
+//   c. 预警与兜底用**同一个**余量系数（各写一个 4 会漂成「预检说够、兜底说不够」）。
+{
+  const install = read('app/src/main/java/me/bmax/apatch/dsh/DshRuntimeInstall.kt');
+
+  must(/internal const val RUNTIME_SPACE_FACTOR = 4L/.test(installer),
+    '缺 RUNTIME_SPACE_FACTOR：预警与兜底各写一个魔数迟早漂');
+  must(/val need = this\.spaceNeededFor\(meta\.sizeBytes\)/.test(installer),
+    '兜底的 need 必须走 spaceNeededFor（与预警共用系数），不能是 meta.sizeBytes * 4');
+  must(/internal fun DshRuntime\.preflightInstallSpace\(metaBytes: Long\): SpacePreflight/.test(installer),
+    '缺 preflightInstallSpace()：UI 拿不到「够不够」就没法提前问用户');
+  must(/val blocked: Boolean get\(\) = freeBytes in 1 until needBytes/.test(installer),
+    'SpacePreflight.blocked 的判据：freeBytes 取不到（-1）时**不拦** —— 读不到数字不该禁止安装');
+
+  // 预警必须排在下载之前，且**两条路径都要有**。
+  //
+  // 判据必须定位到「调用」而不是「函数定义」：spaceGateBeforeInstall 在文件里出现 5 次
+  // （定义 1 + 调用 2 + 注释 2），indexOf 找到的是**定义**那一次，于是
+  // 「删掉 updateRuntime 里的调用」这个变异仍然 GREEN —— 变异测试 1/3 就是栽在这里。
+  // 只认 `if (... ) return@withLock` 这个调用形态，定义与注释都不匹配。
+  const gateCalls = (install.match(/if \(DshRuntime\.spaceGateBeforeInstall\(\)\) return@withLock/g) || []).length;
+  must(gateCalls >= 2,
+    '空间闸门调用不足 2 处（实到 ' + gateCalls + '）：updateRuntime 与 reinstallRuntime 都要过闸门');
+  const gateIdx = install.indexOf('if (DshRuntime.spaceGateBeforeInstall()) return@withLock');
+  const dlIdx = install.indexOf('DshRuntime.downloadAndInstall(preserveData, newest = true)');
+  must(dlIdx > 0 && gateIdx > 0 && gateIdx < dlIdx,
+    '空间闸门排在 downloadAndInstall 之后：等于白下 150MB 才说不够（预警的意义就没了）');
+  must(/preflightInstallSpace\(entry\.toMeta\(\)\)/.test(install),
+    'switchRuntimeVersion 也要预检（那条路径有现成的体积，不用再发网络请求）');
+
+  // 兜底必须**仍然在**（这条防的是「用预警替换兜底」这种"改进"）
+  // 兜底必须**两处都还在**：dsh_err_no_space 在 installer 里出现 3 次（2 处 fail + 1 处注释），
+  // 只查「出现过」的话，删掉任意一处仍然绿 —— 变异测试 5 就是栽在这里。
+  // 所以数**真正的 fail 调用**（带 this.fail 前缀那种），要求 >= 2。
+  const noSpaceFails = (installer.match(/this\.fail\(this\.str\(CoreR\.string\.dsh_err_no_space/g) || []).length;
+  must(noSpaceFails >= 2,
+    '兜底的空间检查不足 2 处（实到 ' + noSpaceFails + '）：下载前与解压前各一处，预警不能替代它们');
+  const freeChecks = (installer.match(/availableSpace\(appContext\.filesDir\)/g) || []).length;
+  must(freeChecks >= 2,
+    '兜底的两处空间检查（下载前 / 解压前）只剩 ' + freeChecks + ' 处，被删了');
+}
+
+// ---- 7. H6：bugreport 采集前的空间预检 ----
+{
+  const logEvent = read('app/src/main/java/me/bmax/apatch/util/LogEvent.kt');
+  must(/internal const val BUGREPORT_MIN_FREE_BYTES/.test(logEvent),
+    '缺 BUGREPORT_MIN_FREE_BYTES：采集没有空间门槛');
+  must(/internal fun bugreportFreeBytes\(context: Context\): Long = runCatching/.test(logEvent),
+    '缺 bugreportFreeBytes()：UI 无法在采集前读一次可用空间');
+  must(/StatFs\(dir\.absolutePath\)\.availableBytes/.test(logEvent),
+    'bugreportFreeBytes 必须真的读 StatFs（返回常量等于没查）');
+  must(/\.getOrDefault\(-1L\)/.test(logEvent),
+    'StatFs 失败时返回 -1（取不到就放行，不能因为读不到数字就禁止采集）');
+}
+
 if (errors.length) {
   console.error('check-install-recovery FAILED:');
   for (const e of errors) console.error('  ✗ ' + e);

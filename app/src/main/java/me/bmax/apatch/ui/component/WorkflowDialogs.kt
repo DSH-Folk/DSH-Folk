@@ -48,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -380,6 +381,80 @@ private fun WorkflowPermissionDialog(
     )
 }
 
+/**
+ * 只读配置底栏：点预览里的节点，从底部滑出这一步的配置（#9）。
+ *
+ * ## 为什么是「只读」而不是可编辑
+ *
+ * 预览的全部意义是「看清这个流程会做什么」。一旦这里能改，它就成了第二个编辑器，
+ * 而两个编辑器各有一套校验时机与自动保存语义 —— 那正是审批弹窗与设置页共用
+ * WorkflowEditorSurface 时要避免的分裂。要看/改请走「编辑」。
+ *
+ * ## 为什么用 bottom sheet 而不是 Dialog
+ *
+ * 用户点节点时视线在画布上，配置从底部上来不会盖住他刚点的那个节点（Dialog 居中，
+ * 正好压在画布中央）。这是「边看边对照」的布局，不是「停下来填表」。
+ */
+@Composable
+internal fun WorkflowNodeReadonlySheet(
+    node: WorkflowNode,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            Text(
+                text = node.name.ifBlank { node.id },
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = node.id + " · " + node.type.id,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(12.dp))
+            // 只显示**这个类型认识的**键：直接遍历 config 会把别的动作留下的垃圾键也列出来
+            // （换动作时整份 config 会被换掉，但 AI 生成的定义可能带多余键）。
+            val keys = editableKeys(node)
+            if (keys.isEmpty()) {
+                Text(
+                    stringResource(CoreR.string.dsh_wf_preview_no_config),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                for (key in keys) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(
+                            key,
+                            modifier = Modifier.width(96.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            node.config(key).orEmpty().ifBlank { "—" },
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
+                Text(stringResource(CoreR.string.dsh_workflow_action_close))
+            }
+        }
+    }
+}
+
 /** 画布上的固定节点尺寸：Canvas 里的连线坐标与卡片本身必须用同一套数字，否则线会飘。 */
 private val NODE_W = 148.dp
 private val NODE_H = 46.dp
@@ -393,20 +468,35 @@ private const val CANVAS_STEP_DP = 18
  * 预览与编辑页共用同一套 [NODE_W]/[NODE_H] 与连线画法，所以「看到的图」和「摆的位置」一致。
  */
 @Composable
-internal fun WorkflowGraphPreview(definition: WorkflowDefinition) {
+internal fun WorkflowGraphPreview(
+    definition: WorkflowDefinition,
+    /**
+     * 点节点时回调（#9「点击节点查看只读配置底栏」）。
+     *
+     * 传 null 时不响应点击 —— 有些调用点（批准弹窗）只想给用户看个形状，
+     * 不需要再点进去看配置。默认 null 是为了让既有三个调用点一行都不用改。
+     */
+    onNodeClick: ((WorkflowNode) -> Unit)? = null,
+) {
     // 预览 = 同一块画布、只读模式。摆位仍由 layoutNodes 提供（有落盘坐标就用、压住了退回
     // 自动分层），于是「预览里看到的」与「编辑器里摆的」是同一份坐标 —— 以前两边各推导一遍，
     // 漂移过一次。
     val placed = remember(definition) { layoutNodes(definition) }
+    // 视口由预览自己持有：缩放与平移是「怎么看」，不是定义的一部分，
+    // 写回 definition 会污染落盘数据（也会让编辑器的摆位被预览操作带跑）。
+    var viewport by remember(definition) { mutableStateOf(WorkflowViewport()) }
     WorkflowBlueprintCanvas(
         definition = definition,
         positions = placed.associate { it.id to Offset(it.x, it.y) },
         readOnly = true,
         modifier = Modifier.fillMaxWidth().height(340.dp),
+        onNodeClick = if (onNodeClick == null) null else { id ->
+            definition.nodes.firstOrNull { it.id == id }?.let(onNodeClick)
+        },
+        viewport = viewport,
+        onViewportChange = { viewport = it },
     )
 }
-
-/** 节点在画布上的坐标：有落盘坐标就用它，全为 0（AI 生成的定义）时按拓扑分层自动摆。 */
 private data class PlacedNode(val id: String, val x: Float, val y: Float)
 
 private fun layoutNodes(definition: WorkflowDefinition): List<PlacedNode> {

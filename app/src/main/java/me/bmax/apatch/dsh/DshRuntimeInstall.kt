@@ -254,11 +254,44 @@ object DshRuntimeInstall {
         ) }
     }
 
+    /**
+     * 安装前的空间闸门（H6）：不够就**立刻**置 ERROR 并给可操作文案，一个字节都不下。
+     *
+     * ## 与 [installMeta] 里那两处兜底的关系
+     *
+     * 那两处是「已经决定要装了、甚至下到一半才发现不够」的兜底，仍然保留：
+     * 空间可能在预检之后被别的应用占掉，兜底是最后一道。
+     * 这里做的是**预警** —— 在拉起下载之前就把话说清楚，
+     * 而不是让用户等一次 150MB 的下载再看到「空间不足」。
+     *
+     * ## 为什么拿不到 metadata 就放行
+     *
+     * 预检要体积，体积来自 metadata（一次网络请求）。请求失败时**不能**因此禁止安装 ——
+     * 那会把「网络抖了一下」变成「装不了」。放行后由兜底接手。
+     *
+     * @return true = 已置 ERROR（调用方必须中止）；false = 可以继续
+     */
+    private suspend fun DshRuntime.spaceGateBeforeInstall(): Boolean {
+        val meta = runCatching { fetchNewestMeta() }.getOrNull() ?: return false
+        val pre = preflightInstallSpace(meta) ?: return false
+        if (!pre.blocked) return false
+        val detail = str(
+            CoreR.string.dsh_space_install_body,
+            pre.needMb,
+            pre.freeMb,
+            pre.shortMb,
+        )
+        appendLog("! " + detail)
+        _state.update { it.copy(phase = DshPhase.ERROR, message = detail) }
+        return true
+    }
     fun updateRuntime(preserveData: Boolean = true, autoStart: Boolean = true) {
         K.scope.launch {
             K.bootMutex.withLock {
                 DshRuntime.stopServer()
                 DshRuntimeInstall.clearSeedLedger()
+                // H6：空间不够就别开始 —— 见 spaceGateBeforeInstall。
+                if (DshRuntime.spaceGateBeforeInstall()) return@withLock
                 DshRuntime.downloadAndInstall(preserveData, newest = true)
                 if (K.current.phase != DshPhase.ERROR) {
                     DshRuntimeInstall.setupResolvConf()
@@ -280,6 +313,8 @@ object DshRuntimeInstall {
                 DshRuntime.stopServer()
                 // 重装等于换了一套全新 rootfs，容器里的插件确实没了，该重新预装
                 DshRuntimeInstall.clearSeedLedger()
+                // H6：空间不够就别开始（同 updateRuntime）。
+                if (DshRuntime.spaceGateBeforeInstall()) return@withLock
                 // 重装 = 装回已装那一份，不跟着通道走（否则「重装」会变成静默升级）
                 DshRuntime.downloadAndInstall(preserveData, newest = false)
                 if (K.current.phase != DshPhase.ERROR) {
@@ -307,6 +342,20 @@ object DshRuntimeInstall {
                 DshLogging.logInfo(CoreR.string.dsh_log_switch_runtime, entry.version, entry.tag)
                 DshRuntime.stopServer()
                 DshRuntimeInstall.clearSeedLedger()
+                // H6：这条路径**不用**发网络请求 —— 用户选中的那个 release 就带着体积，
+                // 直接拿它算，比 spaceGateBeforeInstall（要先 fetchNewestMeta）更准也更快。
+                val pre = DshRuntime.preflightInstallSpace(entry.toMeta())
+                if (pre != null && pre.blocked) {
+                    val detail = DshLogging.str(
+                        CoreR.string.dsh_space_install_body,
+                        pre.needMb,
+                        pre.freeMb,
+                        pre.shortMb,
+                    )
+                    DshLogging.appendLog("! " + detail)
+                    K.stateFlow.update { it.copy(phase = DshPhase.ERROR, message = detail) }
+                    return@withLock
+                }
                 K.stateFlow.update {
                     it.copy(
                         phase = DshPhase.DOWNLOADING,

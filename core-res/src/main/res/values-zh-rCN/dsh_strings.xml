@@ -480,6 +480,12 @@
     <string name="dsh_err_meta_failed">获取运行时信息失败，请检查网络或切换镜像源</string>
     <string name="dsh_err_arch_mismatch">运行时架构不匹配：包是 %1$s，本应用需要 %2$s</string>
     <string name="dsh_err_no_space">存储空间不足（可用 %1$d MB，需约 %2$d MB），请清理后重试</string>
+    <string name="dsh_space_title">存储空间不足</string>
+    <string name="dsh_space_install_body">安装这份运行时需要约 %1$d MB，当前可用 %2$d MB，还差约 %3$d MB。\n\n请先清理出足够空间再装 —— 中途空间不够会留下装了一半的运行时。</string>
+    <string name="dsh_space_bugreport_body">采集日志大约需要 %1$d MB，当前可用 %2$d MB，还差约 %3$d MB。\n\n空间不够时采集中途会失败，前面采到的内容也会一起丢掉。请先清理再试。</string>
+    <string name="dsh_space_go_clean">去清理</string>
+    <string name="dsh_space_cancel">先不装</string>
+    <string name="dsh_space_cancel_bugreport">先不采</string>
     <string name="dsh_err_download_failed">运行时下载失败，请检查网络或切换镜像源</string>
     <string name="dsh_err_sha_mismatch">运行时校验失败（sha256 不匹配），已清除损坏文件，请重试</string>
     <string name="dsh_err_extract_failed">运行时安装失败（解压后 rootfs 不完整）</string>
@@ -2150,6 +2156,8 @@
     <string name="dsh_wf_top_search_hint">搜索流程名或卡片名</string>
     <string name="dsh_wf_top_preview">预览</string>
     <string name="dsh_wf_top_preview_title">预览：%1$s</string>
+    <string name="dsh_wf_preview_no_config">这一步没有可显示的配置</string>
+    <string name="dsh_wf_preview_hint">双指缩放、拖动平移；点节点看它的配置</string>
     <string name="dsh_wf_float_add">加节点</string>
     <string name="dsh_wf_float_copy">复制</string>
     <string name="dsh_wf_float_delete">删除</string>

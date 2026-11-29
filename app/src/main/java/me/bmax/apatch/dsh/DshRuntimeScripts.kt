@@ -969,6 +969,10 @@ internal object DshRuntimeScripts {
           `exists` | `empty`, `value` (not needed for exists/empty). Gives `true`/`false` edges.
         - `logic` -- config: `op` = `and` | `or` | `not`, `sources` = comma-separated ids of
           condition/logic nodes. Gives `true`/`false` edges.
+          **`op=not` takes exactly ONE source** (a NOT of several values is ambiguous: "none of
+          them" and "not all of them" are both defensible, so the format refuses to guess).
+          Write a single id with no comma; two or more is rejected by the validator with
+          `invalid_definition`. `and` / `or` take one or more (at most 8 in total).
         - `extract` -- pull one value out of a step's output into a run variable.
           config: `source` = `lastOutput` | `step:<nodeId>`, `mode` = `text` | `regex` | `json`,
           `pattern` (regex) or `path` (dotted JSON path), `var` (the variable name).

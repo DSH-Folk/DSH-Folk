@@ -2551,9 +2551,92 @@ console.log("\u2500 #16l 展开三档 / 锁定（对齐 TouchTool ActionCard + P
     "锁定的卡在底栏不能删除");
 
   // 锁定三处语义：不能拖动、不能被选中、不能删除。
-  ok(/onDrag = if \(node\.locked\) null else/.test(canvas), "锁定的卡不接拖动");
+  //
+  // #9 之后拖动判据多了 readOnly 一维（只读预览也不许拖）。这里不再钉旧字面量，
+  // 改成钉**语义**：拖动三个回调的判据里必须同时含「不能编辑」与「锁定」。
+  // 只查 node.locked 会把 #9 那个 bug 放回去（预览里能拖节点），所以两条都要。
+  ok(/onDrag = if \(!canEdit \|\| node\.locked\) null/.test(canvas),
+    "锁定的卡不接拖动（且只读预览也不接 —— 判据要同时含 canEdit 与 node.locked）");
+  ok(/onDragStart = if \(!canEdit \|\| node\.locked\) null/.test(canvas) &&
+    /onDragEnd = if \(!canEdit \|\| node\.locked\) null/.test(canvas),
+    "拖动开始/结束同样受 canEdit 与 locked 双重约束（只挡 onDrag 会被 start/end 漏出去）");
   ok(/onTap = \{ if \(!node\.locked\) onNodeClick\?\.invoke\(node\.id\) \}/.test(canvas),
     "锁定的卡点不选中");
+
+// ── #9 只读 DAG 预览：浏览保留 / 修改全挡 ─────────────────────────────
+//
+// ## 这一组抓的是一个"反了两次"的真 bug
+//
+// 改造前 readOnly=true 时：画布平移被挡、双指缩放被挡，而**节点能被拖**。
+// 恰好把"浏览"全禁掉、把唯一真正会改数据的操作放开了 —— 预览里随手一拖就改了布局。
+//
+// ## 判据必须查"计算表达式"，不能查"变量名出现过"
+//
+// 本轮踩过的坑：`val sizeChanged = false` 里变量名还在、进入条件也还在，但功能全废。
+// 所以这里查的是 `if (!canEdit || node.locked) null` 这种**完整判据**，
+// 不是查 canEdit 这个词有没有出现。
+{
+  // ① 只读态**保留**缩放平移（浏览操作）
+  //
+  // 反向查：不能再有「readOnly 分支里只有 detectTapGestures」那种写法。
+  ok(!/if \(readOnly\) \{\s*\/\/[^\n]*\n\s*Modifier\.pointerInput\(Unit\) \{/.test(canvas),
+    "只读分支里没有把画布手势缩成只剩点击（那会把缩放平移一起禁掉）");
+  // 正向：画布手势不再按 readOnly 分叉 —— 浏览操作两态一致
+  //
+  // 判据查的是「detectTransformGestures 的挂载路径里有没有 readOnly 闸门」：
+  // 只查「注释里有没有那句话」是能被空壳骗过去的（变异测试⑧首轮就是 GREEN ——
+  // 我用 .then(if (readOnly) Modifier else ...) 把缩放平移挡掉了，注释却还在）。
+  //
+  // 做法：取手势链那一段，里面不许出现对 readOnly 的条件判断。
+  const gestureAt = canvas.indexOf("detectTransformGestures { centroid, panChange, zoomChange");
+  const gestureSeg = gestureAt > 0 ? canvas.slice(Math.max(0, gestureAt - 900), gestureAt) : "";
+  ok(gestureSeg.length > 0, "找得到画布的缩放平移手势块（找不到时下面的断言会静默失效）");
+  ok(!/if \(readOnly\)/.test(gestureSeg) && !/\.then\(if \(readOnly\)/.test(gestureSeg),
+    "缩放平移手势前面没有 readOnly 闸门（有它 = 只读预览里挪不动图）");
+  // 缩放平移真的还在
+  ok(/detectTransformGestures/.test(canvas) && /zoomAround\(centroid, zoomChange, panChange\)/.test(canvas),
+    "画布保留双指缩放 + 平移（只读态也要能挪动图看清全貌）");
+
+  // ② 修改类操作**全部**由 canEdit 判据挡住
+  ok(/val canEdit = !readOnly/.test(canvas),
+    "有唯一的修改类判据 canEdit = !readOnly（分散判断正是这个 bug 的成因）");
+  for (const pair of [
+    ["onDrag", "拖动"],
+    ["onDragStart", "拖动开始"],
+    ["onDragEnd", "拖动结束"],
+  ]) {
+    ok(new RegExp(pair[0] + " = if \\(!canEdit \\|\\| node\\.locked\\) null").test(canvas),
+      pair[1] + "在只读态被挡住（判据同时含 canEdit 与 locked）");
+  }
+  for (const pair of [
+    ["onParamChange", "改参数"],
+    ["onToggleExpand", "展开"],
+    ["onToggleLock", "锁定"],
+    ["onCopy", "复制"],
+    ["onDelete", "删除"],
+    ["onEdit", "编辑"],
+  ]) {
+    ok(new RegExp(pair[0] + " = if \\(!canEdit\\) null").test(canvas),
+      pair[1] + "在只读态被挡住（靠「宿主没传 null」是巧合，不是判据）");
+  }
+  // ③ 拉连线也是改数据
+  ok(/onPinDrag = if \(!canEdit\) null else/.test(canvas),
+    "拉连线在只读态被挡住（新增一条边 = 改数据）");
+
+  // ④ 点节点看只读配置底栏
+  ok(/internal fun WorkflowGraphPreview\([\s\S]{0,400}?onNodeClick: \(\(WorkflowNode\) -> Unit\)\? = null/.test(SRC.dialogs),
+    "预览接受 onNodeClick（点击节点查看配置）");
+  ok(/internal fun WorkflowNodeReadonlySheet\(/.test(SRC.dialogs),
+    "有只读配置底栏 WorkflowNodeReadonlySheet");
+  // 底栏必须是**只读**：出现任何 onValueChange/onChange 就说明它变成第二个编辑器了
+  const sheet = SRC.dialogs.slice(SRC.dialogs.indexOf("internal fun WorkflowNodeReadonlySheet("));
+  const sheetBody = sheet.slice(0, sheet.indexOf("@Composable", 10));
+  ok(!/onValueChange|OutlinedTextField|BasicTextField/.test(sheetBody),
+    "只读底栏里没有输入控件（有它就是第二个编辑器，校验与自动保存语义会分裂）");
+  // 视口由预览自己持有，不写回 definition
+  ok(/var viewport by remember\(definition\) \{ mutableStateOf\(WorkflowViewport\(\)\) \}/.test(SRC.dialogs),
+    "预览自己持有视口（写回 definition 会污染落盘坐标）");
+}
 
   // 两个新字段必须落盘，否则关掉重开就丢。
   ok(/\.put\(\"expandType\", expandType\.id\)/.test(models), "展开档位会存盘");

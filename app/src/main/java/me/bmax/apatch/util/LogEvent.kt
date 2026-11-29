@@ -2,6 +2,7 @@ package me.bmax.apatch.util
 
 import android.content.Context
 import android.os.Build
+import android.os.StatFs
 import android.system.Os
 import com.topjohnwu.superuser.ShellUtils
 import me.bmax.apatch.apApp
@@ -178,6 +179,37 @@ private fun prepareOut(file: File): Boolean {
     }
     return file.exists()
 }
+
+
+/**
+ * bugreport 采集需要的可用空间下限（H6）。
+ *
+ * ## 为什么要预检
+ *
+ * 采集项里有 dmesg / logcat / tombstones / dropbox / pstore 等十来个 tarball，
+ * 加起来几十 MB。空间不足时的表现**不是**干净的报错：写入中途 ENOSPC，
+ * 前面采到的东西全废，用户等了半天得到一句「采集失败」——
+ * 而那看起来像「应用坏了」，不像「磁盘满了」。
+ *
+ * ## 为什么是 64MB
+ *
+ * 真机上 logcat 全量 + 几个 tarball 通常在 20–40MB 量级；64MB 留一倍余量，
+ * 又不会大到把本来能采的情况拦掉（采集量随窗口大小差很多）。
+ * 这是**下限门槛**，不是精确预算 —— 精确预算要先把每一项都跑一遍才知道，那时已经太晚。
+ */
+internal const val BUGREPORT_MIN_FREE_BYTES = 64L * 1024 * 1024
+
+/**
+ * 采集前读一次可用空间（H6）。返回可用字节数，取不到时返回 -1。
+ *
+ * 只读，不改任何状态。调用方拿它与 [BUGREPORT_MIN_FREE_BYTES] 比，自己决定是否先问用户。
+ * 取不到（-1）时不拦：宁可让它去撞真实的写盘失败，也不要因为读不到数字就禁止采集。
+ */
+internal fun bugreportFreeBytes(context: Context): Long = runCatching {
+    val dir = context.cacheDir
+    dir.mkdirs()
+    StatFs(dir.absolutePath).availableBytes
+}.getOrDefault(-1L)
 
 suspend fun getBugreportFile(context: Context, window: LogWindow = LogWindow.All): File = withContext(Dispatchers.IO) {
 

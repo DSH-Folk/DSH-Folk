@@ -105,6 +105,65 @@ internal suspend fun DshRuntime.downloadAndInstall(preserveData: Boolean = true,
     this.installMeta(meta, preserveData)
 }
 
+
+/**
+ * 安装前空间预检的结果（H6）。
+ *
+ * 与 [installMeta] 里那两处 `dsh_err_no_space` 的区别是**时机**：那两处是兜底
+ * （已经决定要装了、甚至在下载/解压途中才发现不够），这里是**动手之前**问用户，
+ * 让他有机会先清一下。两者都保留 —— 空间可能在预警之后被别的应用占掉。
+ */
+internal data class SpacePreflight(
+    /** 需要的字节数（含解压余量）。 */
+    val needBytes: Long,
+    /** 当前可用字节数。-1 = 取不到（StatFs 失败），此时不拦。 */
+    val freeBytes: Long,
+) {
+    /** 取不到可用空间时不拦：宁可让它去撞兜底，也不要因为读不到数字就禁止安装。 */
+    val blocked: Boolean get() = freeBytes in 1 until needBytes
+
+    val needMb: Long get() = needBytes / 1024 / 1024
+    val freeMb: Long get() = if (freeBytes < 0) -1 else freeBytes / 1024 / 1024
+
+    /** 还差多少（MB）。够用时为 0。 */
+    val shortMb: Long get() = if (!blocked) 0 else (needMb - freeMb).coerceAtLeast(1)
+}
+
+/**
+ * 装一份约 [metaBytes] 字节的运行时需要多少空间。
+ *
+ * 4 倍余量的理由与 [installMeta] 里那条一致：rootfs 解压后约为压缩包的 3 倍，
+ * 加上压缩包自身 ≈ 4 倍。两处必须用**同一个系数**，否则会出现
+ * 「预检说够、装到一半兜底说不》」这种自相矛盾。
+ */
+internal fun DshRuntime.spaceNeededFor(metaBytes: Long): Long =
+    if (metaBytes <= 0) 0 else metaBytes * RUNTIME_SPACE_FACTOR
+
+/**
+ * 安装前预检（H6）：算一次「够不够」，供 UI 在**动手之前**弹预警。
+ *
+ * 只读不写、不改状态机 —— 调用方拿 [SpacePreflight.blocked] 决定是否先问用户。
+ * 真正的兜底仍在 [installMeta] 里，这里不替代它。
+ */
+internal fun DshRuntime.preflightInstallSpace(metaBytes: Long): SpacePreflight {
+    val need = spaceNeededFor(metaBytes)
+    val free = availableSpace(appContext.filesDir)
+    return SpacePreflight(needBytes = need, freeBytes = free)
+}
+
+/**
+ * 空间预检（H6）：从当前 metadata 拿体积再算。取不到 metadata 时返回 null（不拦）。
+ *
+ * 为什么要单独一条：UI 在「用户点了安装」那一刻还不知道体积，
+ * 而 [fetchNewestMeta] 要发网络请求 —— 这里允许调用方先拿缓存/上一次的值，
+ * 拿不到就返回 null，让流程继续走（兜底还在）。
+ */
+internal fun DshRuntime.preflightInstallSpace(meta: DshMeta?): SpacePreflight? =
+    meta?.takeIf { it.sizeBytes > 0 }?.let { preflightInstallSpace(it.sizeBytes) }
+
+/** 运行时安装的空间余量系数（压缩包 × N）。与 [installMeta] 的兜底共用这一个数。 */
+internal const val RUNTIME_SPACE_FACTOR = 4L
+
 /**
  * 用一份**已知**的 metadata 走完安装：架构闸门 → 最低 App 闸门 → 空间 → 下载
  * （多镜像竞速）→ sha256 → 解压 → 落盘版本。
@@ -137,9 +196,12 @@ internal suspend fun DshRuntime.installMeta(meta: DshMeta, preserveData: Boolean
     }
     // 空间检查放在下载之前：rootfs 解压后约为压缩包的 3 倍，加上压缩包自身
     // 需要约 4 倍余量。等下载完再查等于白下 100 多 MB。
+    //
+    // 系数走 [RUNTIME_SPACE_FACTOR]（H6）：UI 的预检用同一个数，
+    // 两处若各写一个 4，迟早出现「预检说够、这里说不够」的自相矛盾。
     if (meta.sizeBytes > 0) {
         val free = this.availableSpace(appContext.filesDir)
-        val need = meta.sizeBytes * 4
+        val need = this.spaceNeededFor(meta.sizeBytes)
         if (free in 1..need) {
             this.fail(this.str(CoreR.string.dsh_err_no_space, free / 1024 / 1024, need / 1024 / 1024))
             return
@@ -159,7 +221,11 @@ internal suspend fun DshRuntime.installMeta(meta: DshMeta, preserveData: Boolean
         this.fail(this.str(CoreR.string.dsh_err_sha_mismatch))
         return
     }
-    // 二次确认：metadata 里的 sizeBytes 可能与实际有偏差，用真实体积再算一次
+    // 二次确认：metadata 里的 sizeBytes 可能与实际有偏差，用真实体积再算一次。
+    //
+    // 这里用 **3** 而不是 [RUNTIME_SPACE_FACTOR] 的 4：压缩包已经落盘、不再需要那份额外空间，
+    // 只剩「解压出来的 rootfs ≈ 3 倍」。用 4 会把已经占掉的那份重复算一遍，
+    // 让本来装得下的情况被误拦。
     val free = this.availableSpace(appContext.filesDir)
     val need = (tarball.length() * 3.0).toLong()
     if (free in 1..need) {

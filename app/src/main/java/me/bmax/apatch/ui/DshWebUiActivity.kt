@@ -132,6 +132,8 @@ import me.bmax.apatch.ui.component.WorkflowDialogHosts
 import me.bmax.apatch.ui.component.TwoColumnGrid
 import me.bmax.apatch.ui.theme.APatchTheme
 import me.bmax.apatch.dsh.DshWebCompat
+import me.bmax.apatch.dsh.UserscriptHttp
+import org.json.JSONObject
 import me.bmax.apatch.util.LauncherIconUtils
 import me.bmax.apatch.util.ui.showToast
 import me.bmax.apatch.res.R as CoreR
@@ -328,6 +330,20 @@ class DshWebUiActivity : AppCompatActivity() {
      * 全在 WebView 实例里，没有 API 能抽出来再还回去。详见 [DshWebTab] 的类注释。
      */
     private var tabStore: DshWebTabStore? = null
+
+    /**
+     * **当前主文档**的 URL，由 [onPageStarted] 维护。
+     *
+     * 与 Compose 里的 `currentUrl` 是两回事：那个是给界面显示的（跟着活动标签走，
+     * 有延迟、也可能被组合期改写）；这个只服务于**安全判断**，必须由导航回调直接写、
+     * 且只反映"最近一次主文档导航到了哪里"。
+     *
+     * 为什么安全判断不能复用 `tabStore.active.url`：那是"用户正在看的标签"的地址，
+     * 而后台标签的页面照样能执行 JS、照样能调桥。用 active 去判后台页的来源会判错，
+     * 而且是往**宽松**的方向错（后台的外站页会被当成活动标签的回环页）。
+     */
+    @Volatile
+    private var currentPageUrl: String? = null
 
     /**
      * **当前活动标签**的 WebView。
@@ -819,6 +835,7 @@ class DshWebUiActivity : AppCompatActivity() {
                                 addJavascriptInterface(BlobBridge(), BLOB_BRIDGE)
                                 // 用户脚本的 GM_notification 落到原生 Toast
                                 addJavascriptInterface(UserscriptBridge(), USERSCRIPT_BRIDGE)
+                                addJavascriptInterface(UserscriptBridge(), FETCH_BRIDGE)
                                 // 扩展拦截点：WebView 建好、宿主设置全部就位之后，给扩展一次调整机会。
                                 //
                                 // 为什么放在桥都挂完之后：扩展若想把某个桥换成自己的实现，需要先看到
@@ -913,6 +930,9 @@ class DshWebUiActivity : AppCompatActivity() {
                                         favicon: android.graphics.Bitmap?,
                                     ) {
                                         progress = 1
+                                        // 安全判断的依据：见 [currentPageUrl] 的说明。
+                                        // 放在最前面，保证后续任何判断用的都是"这一页"。
+                                        currentPageUrl = u
                                         // 按 view 反查标签：后台标签的页面也会走到这里，
                                         // 一律写 active 会把用户正在看的那个标签改错。
                                         val owner = tabStore?.ownerOf(view)
@@ -1704,12 +1724,7 @@ class DshWebUiActivity : AppCompatActivity() {
             "inset sync: statusTop=$statusBarTopPx screenY=$y cssTop=$cssTop " +
                 "inPip=" + isInPictureInPictureMode,
         )
-        runCatching {
-            wv.evaluateJavascript(
-                insetUpdateScript(cssTop, cssInsetRight, cssInsetBottom, cssInsetLeft),
-                null,
-            )
-        }
+        dispatchToPage(insetUpdateScript(cssTop, cssInsetRight, cssInsetBottom, cssInsetLeft))
     }
 
     /**
@@ -1736,25 +1751,62 @@ class DshWebUiActivity : AppCompatActivity() {
      * dispatchEvent(new Event('resize')) 是浏览器语义里「视口变了」的标准通知，
      * 任何正确实现的前端都应当响应它。这也是宿主与页面之间**唯一**需要约定的东西。
      *
-     * 用 evaluateJavascript 的第三处是有意的：注入脚本（installScripts）与内边距
-     * 数值（insetUpdateScript）是两条既有管道，这里是第三种语义（视口变化），
-     * 混进任何一条都会让那条的判据变得含混。
-     *
-     * **注意**：check-web-shim.js 里 evaluateJavascript 的上限是 **3**，现在正好用满，
-     * 没有放宽、也不该放宽（那条上限防的是「垫片 JS 又贴回 Kotlin」，放宽就退化成
-     * 「记录当前有多少处」）。以后若要再加第四处，必须改设计 —— 合进已有那一处并用
-     * 参数区分，或走 WebMessage，而不是动那个数字。
+     * 派发走 [dispatchToPage]，与注入/内边距/结果回传同一个出口 ——
+     * 这样 `check-web-shim.js` 数到的调用点始终是 1，那条上限（3）再也不会被
+     * 新用途顶到。它防的是「垫片 JS 又贴回 Kotlin」，不是「不许有第 4 个用途」。
      */
+    /**
+     * **所有**向页面派发 JS 的唯一出口。
+     *
+     * ## 为什么要收拢
+     *
+     * `evaluateJavascript` 在这个类里曾经有四类用途：注入脚本、内边距推送、视口变化通知、
+     * 以及新增的 GM_xmlhttpRequest 结果回传。分散调用有两个真实代价：
+     *
+     * 1. **线程亲和性靠每处自己记得**：WebView 的方法有线程亲和性，从 JavaBridge 线程
+     *    （`@JavascriptInterface` 方法就在那儿）直接调会崩。分散写就得每处都记得 post，
+     *    漏一处就是真机崩溃。收拢之后由这一个函数统一 post，调用方不用想这件事。
+     * 2. **门禁无从下手**：`check-web-shim.js` 数调用点，是为了防止"垫片 JS 又贴回
+     *    Kotlin"（注入逻辑散落回原生）。它数的是**分散程度**，不是"不许有第 4 个用途"。
+     *
+     * 所以正确做法不是放宽那个数字（那会让断言退化成"记录当前有多少处"），
+     * 而是让新增用途**不再增加调用点** —— 全部走这里。
+     *
+     * ## 为什么统一 post 到主线程
+     *
+     * 现有三处调用方的线程各不相同：内边距推送来自 layout 回调（主线程）、视口通知来自
+     * `onConfigurationChanged`（可能是主线程也可能不是）、脚本注入来自 `onPageStarted`
+     * （主线程）、结果回传来自 JavaBridge 线程（**不是**主线程）。统一 post 一次是最稳的
+     * 做法 —— 主线程上多 post 一次的开销可以忽略，而漏 post 的代价是崩溃。
+     */
+    private fun dispatchToPage(
+        js: String,
+        target: WebView? = webView,
+        onFailure: ((Throwable) -> Unit)? = null,
+    ) {
+        val wv = target ?: return
+        wv.post {
+            runCatching { wv.evaluateJavascript(js, null) }
+                .onFailure { e ->
+                    Log.w(TAG, "dispatchToPage failed", e)
+                    onFailure?.invoke(e)
+                }
+        }
+    }
+
     private fun notifyViewportResize() {
         val wv = webView ?: return
-        // 必须在主线程：WebView 的方法都有线程亲和性，从 layout 回调里来的是主线程，
-        // 但 onConfigurationChanged 那条路径不一定 —— 统一 post 一次最稳。
+        // 必须在主线程：WebView 的方法都有线程亲和性（requestLayout 也是）。
+        // 这里保留自己的 post（因为要先 requestLayout/invalidate 再派发），
+        // 派发本身走 dispatchToPage —— 它在已处于主线程时会再 post 一次，无害。
         wv.post {
             runCatching {
                 wv.requestLayout()
                 wv.invalidate()
-                wv.evaluateJavascript(VIEWPORT_RESIZE_SCRIPT, null)
-            }.onFailure { Log.w(TAG, "viewport resize 通知失败（页面可能仍是旧宽度）", it) }
+            }.onFailure { Log.w(TAG, "viewport resize 布局刷新失败", it) }
+            dispatchToPage(VIEWPORT_RESIZE_SCRIPT) {
+                Log.w(TAG, "viewport resize 通知失败（页面可能仍是旧宽度）", it)
+            }
         }
     }
 
@@ -1909,6 +1961,136 @@ class DshWebUiActivity : AppCompatActivity() {
                 .ifEmpty { return }
             runOnUiThread { showToast(this@DshWebUiActivity, body) }
         }
+
+        /**
+         * `GM_xmlhttpRequest` 的入口。
+         *
+         * ## 为什么这里还要再判一次 origin
+         *
+         * 桥本身有 origin 隔离（进外站时 [setBridgesFor] 会把它摘掉，[onPageStarted]
+         * 再兜一层）。但那套机制保护的是"桥存不存在"，而这里要防的是**"存在时被谁调"**：
+         *
+         *  - 摘桥依赖时序：`shouldOverrideUrlLoading` → `onPageStarted` → 页面脚本执行。
+         *    极端情况下（重定向、页面内 location 赋值、后台标签）存在窗口期；
+         *  - 更根本的是，桥一旦挂着，**同一 WebView 里任何页面**的 JS 都能调它，
+         *    包括回环页上被注入的第三方用户脚本 —— 而用户脚本正是我们不完全信任的那部分。
+         *
+         * 所以这里独立判一次：只看**当前页**是不是回环。不依赖上游有没有摘桥，
+         * 也不依赖"用户脚本只跑在回环页"这个假设（那是注入侧的约定，不是这里的保证）。
+         *
+         * ## 为什么用 currentPageUrl 而不是参数里的 origin
+         *
+         * 参数是脚本传的，脚本可以随便写 `origin: "http://127.0.0.1"` 来伪造。
+         * 必须用宿主自己记的、由 [onPageStarted] 维护的那个值。
+         */
+        @JavascriptInterface
+        fun request(
+            id: String?,
+            method: String?,
+            url: String?,
+            headersJson: String?,
+            body: String?,
+            timeoutMs: Int,
+        ) {
+            val reqId = id?.takeIf { it.isNotEmpty() } ?: return
+
+            // ── 来源校验（安全关键，见上面的说明）──
+            if (!isLoopback(currentPageUrl)) {
+                Log.w(TAG, "GM_xmlhttpRequest rejected: caller page is not loopback")
+                failRequest(reqId, "forbidden-origin")
+                return
+            }
+            if (url.isNullOrBlank()) {
+                failRequest(reqId, "empty-url")
+                return
+            }
+
+            // 解析请求头。格式非法就当没有（不因为脚本传错 JSON 就整个拒绝）。
+            val headers = runCatching {
+                if (headersJson.isNullOrBlank()) emptyMap()
+                else {
+                    val o = org.json.JSONObject(headersJson)
+                    o.keys().asSequence().associateWith { k -> o.optString(k, "") }
+                }
+            }.getOrDefault(emptyMap())
+
+            // ── 实际请求放到 IO 线程 ──
+            //
+            // 不放到 runOnUiThread：@JavascriptInterface 的方法本来就在 WebView 的
+            // JavaBridge 线程上（不是 UI 线程），做网络请求不会卡界面。但也不能让它
+            // 无限期占着那个线程 —— 所以超时是必须的（UserscriptHttp 内部有上下限）。
+            val targetUrl = url
+            val m = (method ?: "GET").uppercase()
+            val b = body?.takeIf { it.isNotEmpty() }
+            Thread({
+                val result = runCatching {
+                    UserscriptHttp.execute(m, targetUrl, headers, b, timeoutMs)
+                }.getOrElse { UserscriptHttp.Result(false, 0, "", it.message ?: "unknown") }
+                // 结果回给页面的 __dshFetchDone（见 Userscripts.blob 里的同名函数）
+                deliverFetchResult(reqId, result)
+            }, "dsh-userscript-fetch").apply { isDaemon = true }.start()
+        }
+
+        /**
+         * 中止一个进行中的请求。
+         *
+         * 目前只做"让脚本侧的回调不再触发"（脚本自己记的 pending 表会清掉）。
+         * **不真的中断 socket** —— 那需要给每个请求持有连接引用，收益不大：
+         * 请求本身有超时上限，最多浪费一次出站流量。脚本调用 abort 通常是
+         * "我不再关心结果了"，而不是"必须立刻停止传输"。
+         */
+        @JavascriptInterface
+        fun abort(id: String?) {
+            val reqId = id?.takeIf { it.isNotEmpty() } ?: return
+            sendFetchResult(reqId, ok = false, status = 0, body = "", error = "aborted")
+        }
+
+        /** 把一次执行结果送回页面。 */
+        private fun deliverFetchResult(reqId: String, r: UserscriptHttp.Result) {
+            sendFetchResult(reqId, r.ok, r.status, r.body, r.error)
+        }
+        
+        /**
+         * **唯一**把结果交回页面的地方 —— 成功、失败、中止、超时全走它。
+         *
+         * ## 为什么合成一个
+         *
+         * 原本成功与中止各写了一遍 `evaluateJavascript`，做的是同一件事
+         * （把一段 JSON 交给 `__dshFetchDone`），只是参数不同。合并有两个好处：
+         *
+         * 1. **参数拼装只有一处**，`JSONObject.quote` 漏在某一条路径上就是 JS 注入漏洞
+         *    （脚本体里带引号就能逃逸出字符串字面量）；
+         * 2. `check-web-shim.js` 数的是 `evaluateJavascript` 的**调用点**，
+         *    合并后不再因为"多了一个用途"而顶到上限 —— 那条上限防的是
+         *    「垫片 JS 又贴回 Kotlin」，不该被新用途推高。
+         *
+         * 参数全部经过 [JSONObject.quote]，包括 `status`（它是 Int，但拼进 JS 时
+         * 仍走同一套，避免将来有人把它改成字符串后忘了转义）。
+         */
+        private fun sendFetchResult(
+            reqId: String,
+            ok: Boolean,
+            status: Int,
+            body: String,
+            error: String?,
+        ) {
+            val js = buildString {
+                append("if(window.__dshFetchDone)window.__dshFetchDone(")
+                append(JSONObject.quote(reqId)).append(",")
+                append(if (ok) "true" else "false").append(",")
+                append(status).append(",")
+                append(JSONObject.quote(body)).append(",")
+                append(if (error == null) "null" else JSONObject.quote(error))
+                append(");")
+            }
+            // dispatchToPage 自己会 post 到主线程，不需要再 runOnUiThread。
+            dispatchToPage(js) { Log.w(TAG, "deliver fetch result failed", it) }
+        }
+
+        /** 拒绝请求：回一个错误结果，让脚本的 onerror 正常触发（而不是永远挂着）。 */
+        private fun failRequest(reqId: String, reason: String) {
+            deliverFetchResult(reqId, UserscriptHttp.Result(false, 0, "", reason))
+        }
     }
 
     private inner class BlobBridge {
@@ -2022,7 +2204,13 @@ class DshWebUiActivity : AppCompatActivity() {
         // 显式判空：智能转换只对「null 检查后的不可变参数」生效，不依赖 stdlib 的契约注解
         if (view == null || url == null || url.isBlank()) return
         WebScripts.injections(this, url, currentInsets()).forEach {
-            view.evaluateJavascript(it, null)
+            // **必须显式传 view**，不能用默认的 webView 字段。
+            //
+            // onPageStarted 对后台标签的页面同样会触发（见那里的注释），此时
+            // `view` 是那个后台 WebView，而 `webView` 字段指的是活动标签 ——
+            // 用默认值会把后台标签的脚本注入到用户正在看的页面上，
+            // 而真正需要它的那个标签什么都没拿到。
+            dispatchToPage(it, target = view)
         }
     }
 
@@ -2189,6 +2377,15 @@ class DshWebUiActivity : AppCompatActivity() {
         private const val USERSCRIPT_BRIDGE = "DshFolkNotify"
 
         /**
+         * `GM_xmlhttpRequest` 的桥名。
+         *
+         * **必须是独立的桥**，不能塞进 [USERSCRIPT_BRIDGE]：两者生命周期不同 ——
+         * notify 只在回环页上有意义，出站请求更危险，将来可能单独开关。
+         * 共用一个名字会让"只想摘掉其中一个"变成摘掉全部。
+         */
+        private const val FETCH_BRIDGE = "DshFolkFetch"
+
+        /**
          * document-start 脚本允许的 origin 规则。
          *
          * 格式 `SCHEME "://" HOSTNAME_PATTERN [":" PORT]`，**端口不写就默认 80/443**，
@@ -2266,9 +2463,11 @@ class DshWebUiActivity : AppCompatActivity() {
             if (loopback) {
                 v.addJavascriptInterface(BlobBridge(), BLOB_BRIDGE)
                 v.addJavascriptInterface(UserscriptBridge(), USERSCRIPT_BRIDGE)
+                v.addJavascriptInterface(UserscriptBridge(), FETCH_BRIDGE)
             } else {
                 v.removeJavascriptInterface(BLOB_BRIDGE)
                 v.removeJavascriptInterface(USERSCRIPT_BRIDGE)
+                v.removeJavascriptInterface(FETCH_BRIDGE)
             }
             owner.bridgesAttached = loopback
             Log.i(TAG, "bridges " + (if (loopback) "attached" else "removed") + " for origin switch")

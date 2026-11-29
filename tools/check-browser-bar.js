@@ -300,7 +300,17 @@ console.log("\n── #6/H5 小窗尺寸变化与视口重排 ──");
     "调 requestLayout（否则 WebView 仍按旧尺寸测量）");
   ok(/invalidate\(\)/.test(notifyBody),
     "调 invalidate（否则合成层不重绘，右侧黑边留着）");
-  ok(/evaluateJavascript\(\s*VIEWPORT_RESIZE_SCRIPT/.test(notifyBody),
+  //
+  // 判「确实下发了 VIEWPORT_RESIZE_SCRIPT」，而不是「用了哪个 API 下发」。
+  //
+  // 原来这里写的是 /evaluateJavascript\(\s*VIEWPORT_RESIZE_SCRIPT/，它把断言
+  // 绑在了具体调用形式上。后来所有页面派发统一收拢进 dispatchToPage（为了不再
+  // 增加 evaluateJavascript 的调用点），**行为完全没变**，这条却红了 ——
+  // 那是断言在管实现细节，不是在管行为。
+  //
+  // 两种形式都认：直接 evaluate，或经 dispatchToPage。判据回到「脚本有没有被发下去」。
+  //
+  ok(/evaluateJavascript\(\s*VIEWPORT_RESIZE_SCRIPT|dispatchToPage\(\s*VIEWPORT_RESIZE_SCRIPT/.test(notifyBody),
     "下发 VIEWPORT_RESIZE_SCRIPT（否则页面视口还是旧 CSS 宽度，横向溢出）");
   // 必须在主线程 post：onConfigurationChanged 那条路径不保证在主线程。
   ok(/wv\.post\s*\{|post\s*\{/.test(notifyBody),

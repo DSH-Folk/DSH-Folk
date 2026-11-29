@@ -135,10 +135,21 @@ fun GeneralSettingsContent(
     var predictiveBackEnabled by remember { mutableStateOf(prefs.getBoolean("predictive_back_enabled", true)) }
 
     // 采集并分享日志（两级对话框确认时间窗口后调用）。
-    val collectAndShare: (LogWindow) -> Unit = { window ->
+    // 空间不足预警（H6）：采集**之前**先问用户，而不是采到一半 ENOSPC 把已采的全废掉。
+    //
+    // 为什么不用 AlertDialog 直接在协程里弹：Compose 的弹窗必须是组合期的状态。
+    // 这里只放一个「待确认的窗口」，真正的 AlertDialog 挂在下面组合里。
+    var pendingBugreportWindow by remember { mutableStateOf<LogWindow?>(null) }
+    var bugreportSpace by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+
+    // 采集失败只提示，不让异常穿出协程把应用带走：真机上报过 EACCES 崩溃，
+    // 用户看到的是「点发送日志 → 应用闪退」，比「这次没采到」糟糕得多。
+    //
+    // 抽成具名 lambda 是为了让「预警后用户坚持继续」那条路能直接调它，
+    // 而不是把同一段逻辑抄两遍（抄了就会漂）。**声明在 collectAndShare 之前**：
+    // Kotlin 的局部 val 不能前向引用，顺序反了就是编译错。
+    val collectAndShareNow: (LogWindow) -> Unit = { window ->
         scope.launch {
-            // 采集失败只提示，不让异常穿出协程把应用带走：真机上报过 EACCES 崩溃，
-            // 用户看到的是「点发送日志 → 应用闪退」，比「这次没采到」糟糕得多
             val bugreport = loadingDialog.withLoading {
                 withContext(Dispatchers.IO) { runCatching { getBugreportFile(context, window) }.getOrNull() }
             }
@@ -176,6 +187,73 @@ fun GeneralSettingsContent(
                 )
             )
         }
+    }
+
+    // 带空间预检的入口（H6）：先问、再采。
+    //
+    // 为什么预警和采集是两个 lambda：预警要等用户在弹窗里做决定，
+    // 而采集是同步一段跑完的。混在一起就得在协程里挂一个 suspend 等 UI 回调，
+    // 那既难读又容易泄漏（用户退出页面后协程还挂着）。
+    val collectAndShare: (LogWindow) -> Unit = { window ->
+        scope.launch {
+            val free = withContext(Dispatchers.IO) { bugreportFreeBytes(context) }
+            if (free in 1 until BUGREPORT_MIN_FREE_BYTES) {
+                // 不够：记下这次要采的窗口，弹预警，等用户决定。
+                // 用户选「仍然继续」时走 collectAndShareNow —— 兜底仍是真实的写盘失败。
+                bugreportSpace = free to BUGREPORT_MIN_FREE_BYTES
+                pendingBugreportWindow = window
+            } else {
+                collectAndShareNow(window)
+            }
+        }
+    }
+
+    // 空间不足预警框（H6）。文案要说清「要多少 / 有多少 / 还差多少」——
+    // 只说「空间不足」用户不知道要清多少，只能说"我去清一下"然后回来再撞一次。
+    val spaceWarn = bugreportSpace
+    if (spaceWarn != null) {
+        val (freeBytes, needBytes) = spaceWarn
+        val toMb = { v: Long -> v / 1024 / 1024 }
+        AlertDialog(
+            onDismissRequest = {
+                bugreportSpace = null
+                pendingBugreportWindow = null
+            },
+            title = { Text(stringResource(CoreR.string.dsh_space_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        CoreR.string.dsh_space_bugreport_body,
+                        toMb(needBytes),
+                        toMb(freeBytes),
+                        (toMb(needBytes) - toMb(freeBytes)).coerceAtLeast(1),
+                    ),
+                )
+            },
+            confirmButton = {
+                // 「去清理」：跳到应用详情页（用户在那里能清缓存/卸载）。
+                TextButton(onClick = {
+                    bugreportSpace = null
+                    pendingBugreportWindow = null
+                    runCatching {
+                        context.startActivity(
+                            android.content.Intent(
+                                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                android.net.Uri.parse("package:" + context.packageName),
+                            ),
+                        )
+                    }
+                }) { Text(stringResource(CoreR.string.dsh_space_go_clean)) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    // 「先不采」：什么都不做。**不**在空间不够时偷偷继续 ——
+                    // 那样用户会等半天拿到一份残缺的报告。
+                    bugreportSpace = null
+                    pendingBugreportWindow = null
+                }) { Text(stringResource(CoreR.string.dsh_space_cancel_bugreport)) }
+            },
+        )
     }
 
     SplicedColumnGroup(flat = flat, highlightKey = highlightKey) {

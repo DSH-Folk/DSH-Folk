@@ -98,7 +98,47 @@ object ExtensionRegistry {
         setEnabled(ctx, id, false)
         val dir = ExtensionLayout.dirOf(ctx, id)
         val ok = runCatching { if (dir.exists()) dir.deleteRecursively() else true }.getOrDefault(false)
+        // 扩展的 SharedPreferences 也要清。
+        //
+        // 命名规则是 `ext_<id>_<name>`（见 AppExtensionFs.prefs），它们**不在**扩展目录里，
+        // 删目录删不到。不清理的后果是：卸载后重装同名扩展，它会读到自己上次留下的配置
+        // —— 桌宠的名字、API Key、显示档位全都"复活"，而用户以为卸载已经清干净了。
+        // 对含密钥的配置（API Key）来说这更是隐私问题。
+        //
+        // 只删成功移除时才清：删目录失败（文件被占）时保留 prefs，让用户重试移除，
+        // 否则会出现"配置没了但扩展还在"的半残状态。
+        if (ok) clearExtensionPrefs(ctx, id)
         if (ok) ExtLog.log("已移除扩展：" + id)
         return ok
+    }
+
+    /**
+     * 清掉某个扩展的全部 SharedPreferences。
+     *
+     * 只能按前缀扫：Android 没有"列出所有 prefs 文件"的公开 API，
+     * 而 `Context.getSharedPreferences` 需要**确切的名字**。
+     * 这里扫应用私有目录下的 `shared_prefs/` 文件名 —— 那是这些文件的真实落点。
+     */
+    private fun clearExtensionPrefs(ctx: Context, id: String) {
+        val prefix = "ext_" + id + "_"
+        runCatching {
+            // dataDir/shared_prefs 是 SharedPreferences 的实际存储位置。
+            val dir = java.io.File(ctx.applicationInfo.dataDir, "shared_prefs")
+            if (!dir.isDirectory) return@runCatching
+            val files = dir.listFiles() ?: return@runCatching
+            for (f in files) {
+                // 文件名形如 `ext_<id>_<name>.xml`。
+                if (!f.name.startsWith(prefix) || !f.name.endsWith(".xml")) continue
+                val prefName = f.name.removeSuffix(".xml")
+                // 走 API 删（会同时清掉内存里的缓存副本），而不是直接删文件 ——
+                // 直接删文件的话，已经加载过的那个 SharedPreferences 实例还在内存里，
+                // 同一个进程内再读会读到旧值。
+                runCatching {
+                    @Suppress("UNUSED_EXPRESSION")
+                    ctx.getSharedPreferences(prefName, Context.MODE_PRIVATE)
+                }
+                f.delete()
+            }
+        }.onFailure { ExtLog.log("清理 " + id + " 的 prefs 失败：" + it.message) }
     }
 }

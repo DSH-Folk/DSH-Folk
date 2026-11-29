@@ -498,6 +498,12 @@ This overwrites settings files and uninstalls plugins the snapshot does not cont
     <string name="dsh_err_meta_failed">Could not fetch runtime info. Check the network or switch mirror.</string>
     <string name="dsh_err_arch_mismatch">Runtime architecture mismatch: package is %1$s, this app build needs %2$s</string>
     <string name="dsh_err_no_space">Not enough storage (%1$d MB free, about %2$d MB needed). Free some space and retry.</string>
+    <string name="dsh_space_title">Not enough storage</string>
+    <string name="dsh_space_install_body">Installing this runtime needs about %1$d MB; %2$d MB is free, so it is short by about %3$d MB.\n\nFree up enough space first — running out halfway leaves a partially installed runtime behind.</string>
+    <string name="dsh_space_bugreport_body">Collecting the report needs about %1$d MB; %2$d MB is free, so it is short by about %3$d MB.\n\nIf space runs out mid-collection the whole report is lost, including what was already gathered.</string>
+    <string name="dsh_space_go_clean">Free up space</string>
+    <string name="dsh_space_cancel">Not now</string>
+    <string name="dsh_space_cancel_bugreport">Skip for now</string>
     <string name="dsh_err_download_failed">Runtime download failed. Check the network or switch mirror.</string>
     <string name="dsh_err_sha_mismatch">Runtime verification failed (sha256 mismatch). The broken file was removed — please retry.</string>
     <string name="dsh_err_extract_failed">Runtime install failed (rootfs incomplete after extraction)</string>
@@ -2176,6 +2182,8 @@ Downloads and replaces container system files while preserving sessions, plugins
     <string name="dsh_wf_top_search_hint">Search workflow or node name</string>
     <string name="dsh_wf_top_preview">Preview</string>
     <string name="dsh_wf_top_preview_title">Preview: %1$s</string>
+    <string name="dsh_wf_preview_no_config">This step has no configuration to show</string>
+    <string name="dsh_wf_preview_hint">Pinch to zoom, drag to pan; tap a step to see its configuration</string>
     <string name="dsh_wf_float_add">Add node</string>
     <string name="dsh_wf_float_copy">Copy</string>
     <string name="dsh_wf_float_delete">Delete</string>

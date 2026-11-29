@@ -67,9 +67,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -1206,31 +1203,30 @@ internal fun WorkflowEditorSurface(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Spacer(Modifier.height(8.dp))
-                            var pzoom by remember { mutableStateOf(1f) }
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .height(260.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
-                                    .pointerInput(Unit) {
-                                        // 只用来缩放：预览里没有拖动卡的需求，双指就够了。
-                                        detectTransformGestures { _, _, zoomChange, _ ->
-                                            pzoom = (pzoom * zoomChange).coerceIn(0.4f, 1.6f)
-                                        }
-                                    },
-                            ) {
-                                Box(
-                                    Modifier
-                                        .fillMaxSize()
-                                        .graphicsLayer {
-                                            transformOrigin = TransformOrigin(0f, 0f)
-                                            scaleX = pzoom
-                                            scaleY = pzoom
-                                        },
-                                ) {
-                                    WorkflowGraphPreview(def)
-                                }
+                            // 视口交给画布自己管（缩放 + 平移），这里不再套一层 graphicsLayer。
+                            //
+                            // 原来这里自己实现了一遍「双指缩放」：外层 Box 吃 detectTransformGestures
+                            // 改 pzoom，内层用 graphicsLayer 放大。两个问题：
+                            //  1. **只缩放不平移** —— 图一放大，边上的节点就永远看不到了；
+                            //  2. 外层吃掉手势之后，画布内部的视口手势再也收不到事件，
+                            //     两套缩放互相打架（一个改 graphicsLayer，一个改 WorkflowViewport）。
+                            // 现在画布的 readOnly 分支已经保留缩放平移，这一层就是多余的。
+                            var previewNode by remember { mutableStateOf<WorkflowNode?>(null) }
+                            WorkflowGraphPreview(
+                                definition = def,
+                                onNodeClick = { previewNode = it },
+                            )
+                            Text(
+                                stringResource(CoreR.string.dsh_wf_preview_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            // 点节点 → 只读配置底栏（#9）。
+                            previewNode?.let { node ->
+                                WorkflowNodeReadonlySheet(
+                                    node = node,
+                                    onDismiss = { previewNode = null },
+                                )
                             }
                             Spacer(Modifier.height(8.dp))
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
