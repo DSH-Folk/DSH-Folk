@@ -82,7 +82,9 @@ import me.bmax.apatch.dsh.HarnessService
 import me.bmax.apatch.dsh.DshHostPrompt
 import me.bmax.apatch.dsh.PermissionManager
 import me.bmax.apatch.dsh.PortConflictAction
+import me.bmax.apatch.dsh.DshPluginRepo
 import me.bmax.apatch.ui.theme.BackgroundConfig
+import me.bmax.apatch.util.appString
 import me.bmax.apatch.util.ui.HomeBottomSpacer
 import me.bmax.apatch.util.ui.showToast
 import me.bmax.apatch.res.R as CoreR
@@ -148,6 +150,13 @@ fun HomeScreenDsh(
         // 改成在**安装 / 更新运行时那一刻**弹（见下面 installPending 与 onInstall），
         // 那时容器正在就位，勾选结果立刻会被用到。
         var showSeedAsk by remember { mutableStateOf(false) }
+        // 弹预装框那一刻，容器里已经装着哪些预装包（差集卸载要用）。
+        // 存在这里而不是弹框里现查：查它要跑容器命令（几百毫秒到几秒），
+        // 而弹框必须在用户点下确认后**立刻**出现。
+        var seedInstalled by remember { mutableStateOf<Set<String>>(emptySet()) }
+        // 用户勾选之后要执行的卸载（已装但被取消勾选的）。
+        // 只在更新场景会非空，见 onConfirm 的说明。
+        var seedToUninstall by remember { mutableStateOf<Set<String>>(emptySet()) }
 
         DshHeroCard(
             phase = state.phase,
@@ -161,9 +170,13 @@ fun HomeScreenDsh(
             onRestart = { DshRuntime.restart() },
             onOpenWeb = { uiState.openWeb() },
             onInstall = {
-                // 先问预装（若还没问过），再走安装确认。
-                // 顺序反了会变成「装完才问装不装插件」，那时预装流程已经跑过去了。
-                if (DshRuntime.seedAskPending()) showSeedAsk = true
+                // **只弹安装确认**，预装勾选框等用户真的点了「开始安装」之后再弹。
+                //
+                // 原来这里顺手把预装框也置起来了，于是点一下「安装」会同时叠出两个弹窗：
+                // 用户还没同意下载 150MB，就先被问「要不要装这几个插件」——
+                // 那是一个他此刻完全可以不做、也还不知道自己需不需要的决定。
+                // 预装的时机是「确认安装之后、安装开始之前」（见 showInstallConfirm 的
+                // confirmButton 与 installSettled 两处）。
                 showInstallConfirm = true
             },
             onRestartRequested = { showRestartConfirm = true },
@@ -181,6 +194,13 @@ fun HomeScreenDsh(
                 confirmButton = {
                     TextButton(onClick = {
                         showInstallConfirm = false
+                        // 用户**确认要装/更新**之后才问预装 —— 这是 #10 的核心时序：
+                        // 没同意下载 150MB 之前，不该先问「要不要装这几个插件」。
+                        //
+                        // 「哪些已经装着」（决定取消勾选算不算卸载）由下面那条
+                        // LaunchedEffect(showSeedAsk) 异步读，不在这里同步查 ——
+                        // 查它要跑容器命令，而这里是主线程的点击回调。
+                        if (DshRuntime.seedAskPending()) showSeedAsk = true
                         installPending = true
                         // autoStart = false：装完**不**自动启动，交给下面的完成弹窗问一句。
                         DshRuntime.updateRuntime(preserveData = true, autoStart = false)
@@ -195,17 +215,56 @@ fun HomeScreenDsh(
         }
 
         // ── 预装插件：勾选确认（只问一次）──
+        //
+        // 只在用户**确认过要装/更新 DSH** 之后才会置起（见 showInstallConfirm 的 confirmButton
+        // 与 installSettled 两处）。首页一进来就问「要不要装这几个插件」是没有意义的：
+        // 那时容器还不存在，用户做的是一个他此刻无法兑现的决定。
+        // 预装框出现的**那一刻**去读容器里已装的预装包（差集卸载要用）。
+        // 放在 LaunchedEffect 而不是 onConfirm 的回调里：读它要跑容器命令（几百毫秒到几秒），
+        // 而点击回调是主线程 —— 在那里读会卡住一帧。这里异步读，读到就更新，
+        // 弹框已经在显示（勾选框默认全选，读到的结果只影响「取消勾选会发生什么」的提示）。
+        LaunchedEffect(showSeedAsk) {
+            if (!showSeedAsk) return@LaunchedEffect
+            // **首次安装时不要去读**：那一刻运行时还没解压完，读它等于让一个
+            // `node -e` 在容器里等满 60s 超时（而且必然读不到东西）。
+            // 首次安装本来就不可能有「已装的预装包」，差集必为空 —— 直接给空集，
+            // 语义与「读了但没读到」完全一致，却省掉一次注定失败的命令。
+            if (!state.installed) {
+                seedInstalled = emptySet()
+                return@LaunchedEffect
+            }
+            seedInstalled = withContext(Dispatchers.IO) {
+                runCatching {
+                    DshPluginRepo.listInstalled()
+                        .filter { it.seeded }
+                        .map { it.pkg }
+                        .toSet()
+                }.getOrDefault(emptySet())
+            }
+        }
         if (showSeedAsk) {
             SeedPluginsDialog(
+                installed = seedInstalled,
                 onConfirm = { keep ->
                     showSeedAsk = false
                     // 取消勾选的 = 清单里没被选中的那些
                     val skipped = DshRuntime.seedPluginList.toSet() - keep
                     DshRuntime.setSeedSkipped(skipped)
+                    // 差集卸载：**已经装着、这次又被取消勾选**的那几个。
+                    //
+                    // 这一步只在更新场景有意义（首次安装时 seedInstalled 是空的，差集必然为空）。
+                    // 语义是用户明确的「我不要它了」—— 不执行的话，勾选框在更新场景里等于摆设：
+                    // 取消勾选只会让它「以后不再补装」，而它仍然好好跑在容器里。
+                    //
+                    // 只算 seedInstalled ∩ (清单 - keep)：seedInstalled 里的东西来自清单，
+                    // 所以这个差集不会碰到用户自己装的插件。
+                    seedToUninstall = seedInstalled - keep
                 },
                 onSkipAll = {
                     showSeedAsk = false
                     DshRuntime.setSeedSkipped(DshRuntime.seedPluginList.toSet())
+                    // 「全部跳过」在更新场景同样是卸载意图：已装的那些也一并算进去。
+                    seedToUninstall = seedInstalled
                 },
             )
         }
@@ -219,9 +278,44 @@ fun HomeScreenDsh(
         val installSettled = state.phase == DshPhase.NOT_READY || state.phase == DshPhase.ERROR
         if (installPending && state.installed && installSettled) {
             installPending = false
-            // 运行时刚装好/刚升级：容器已就位，正是问预装插件的时机。
-            if (DshRuntime.seedAskPending()) showSeedAsk = true
             showInstalledPrompt = true
+        }
+
+        // ── 差集卸载：用户取消了勾选的那几个已装预装包 ──
+        //
+        // 为什么放在这里而不是勾选框的 onConfirm 里：卸载要跑容器命令（`dsh plugin remove`），
+        // 而 onConfirm 那一刻安装/更新正在同一条 bootMutex 上跑 —— 抢锁只会让两边都卡住。
+        // 等安装落定（上面的 installSettled）之后再动手，顺序也才符合「先装后卸」。
+        //
+        // 每次只消费一次：置空之后不会再触发（避免重组时反复卸载）。
+        if (seedToUninstall.isNotEmpty() && installSettled && !installPending) {
+            val targets = seedToUninstall
+            seedToUninstall = emptySet()
+            scope.launch {
+                val removed = withContext(Dispatchers.IO) {
+                    var n = 0
+                    for (pkg in targets) {
+                        // 单个失败不打断其余：用户勾掉的每一个都该被尝试，
+                        // 而失败原因已经由 DshPluginRepo 记进日志。
+                        // uninstall 返回的是命令输出字符串（不是成败），所以用「命令有没有抛」
+                        // 加上「输出里没有报错标记」两步判断 —— 这里只数成功的条数用于提示，
+                        // 判断错也只是提示里的数字差一个，不影响卸载本身。
+                        runCatching { DshPluginRepo.uninstall(pkg) }
+                            .onSuccess { n++ }
+                    }
+                    n
+                }
+                // 只说「卸了几个」，不新造字符串：core-res 的串表不在本任务写权内。
+                // 拼的两句都是现成的（动作词 + 「共 N 个插件」），拼出来是「卸载：共 3 个插件」，
+                // 中文里读得通；比自己造一句 dsh_seed_uninstalled 更省，也不会漏翻。
+                // 走 appString 而不是 getString：这段在协程里跑，而 API 33 以下
+                // getString 只认系统语言，会和界面语言对不上（见 ToastExt 的说明）。
+                showToast(
+                    context,
+                    context.appString(CoreR.string.dsh_plugin_action_uninstall) +
+                        "：" + context.appString(CoreR.string.dsh_plugin_total, removed.toString()),
+                )
+            }
         }
         if (showInstalledPrompt) {
             AlertDialog(

@@ -4,6 +4,9 @@ import me.bmax.apatch.dsh.ext.ExtensionHookRegistry
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.File
 import me.bmax.apatch.dsh.DshEnv
@@ -72,6 +75,42 @@ object Userscripts {
     fun dir(ctx: Context): File = File(ctx.filesDir, DIR)
 
     /**
+     * 脚本集合的**变更信号**：装 / 卸 / 更新 / 拨开关之后自增，界面收到就重读列表。
+     *
+     * ## 为什么需要它
+     *
+     * 同一份列表现在有**两处**在显示（设置 → 用户脚本、插件首页的「用户脚本」组），
+     * 而装脚本的入口还有第三处（脚本市场页）。原来每处各自在动作之后手动 reload 自己那份
+     * —— 于是「在 A 处装完，切到 B 处还是旧列表」，用户必须切走再切回来才看得到。
+     * 信号化之后，谁改了谁自增，所有在看着的列表各自重读，不需要知道对方存在。
+     *
+     * ## 为什么用 StateFlow 而不是 LiveData / 回调列表
+     *
+     * 这是 :ext-userscripts 模块，**没有** lifecycle 依赖；而且 [Userscripts] 是 object，
+     * 它的生命周期是整个进程，比任何 Activity 都长。StateFlow 正好：
+     *  - 只是内存里的一个值，没有 Activity / Context 时**持有完全安全**（不需要注册/反注册，
+     *    也就没有「忘了注销导致泄漏」这条路径）；
+     *  - 订阅方随自己的协程作用域消失，object 这边不留任何引用；
+     *  - 新订阅者立刻拿到当前值，界面第一次挂上时不会漏掉「刚刚发生过」的那次变更。
+     *
+     * 值本身没有意义（只表示"变过了"），所以给单调自增的 Long 而不是某个快照 ——
+     * 快照会诱使订阅方直接用它当数据源，而真正的数据源永远是 [list]（磁盘 + prefs）。
+     */
+    private val _changes = MutableStateFlow(0L)
+
+    /** 供界面 collect 的变更信号（见 [_changes] 的说明）。 */
+    val changes: StateFlow<Long> get() = _changes.asStateFlow()
+
+    /**
+     * 自增变更信号。所有**真的改动了落盘状态**的地方都要调它（[install] / [remove] /
+     * [setEnabled] 三处原语），上层组合动作（[update] / [commit]）由它们自然触发，
+     * 不必再各写一遍 —— 多写一遍就多一处可能漏的地方。
+     */
+    private fun bump() {
+        _changes.value = _changes.value + 1L
+    }
+
+    /**
      * 来源 URL 存在 prefs 里的键前缀：`userscript_source_<id>` → url。
      *
      * 为什么不写进脚本正文（比如加一行 `// @source`）：正文是用户的东西，往里塞字段等于改
@@ -102,6 +141,7 @@ object Userscripts {
         val next = HashSet(enabledIds(ctx))
         if (on) next.add(id) else next.remove(id)
         prefs(ctx).edit().putStringSet(DshEnv.KEY_USERSCRIPTS_ENABLED, next).apply()
+        bump()
     }
 
     /** 装了哪些脚本。顺序**稳定**（按 id 排序）：注入顺序因此可复现，排查时不必猜。 */
@@ -148,6 +188,10 @@ object Userscripts {
             true
         }.getOrDefault(false)
         if (!wrote) return null
+        // setEnabled 里已经 bump 过一次；这里再 bump 是**故意**的冗余 ——
+        // 信号是单调自增的，"变了"这件事重复说两次没有副作用，而漏说一次就是
+        // "装完列表不刷新"。宁可重复。
+        bump()
         setEnabled(ctx, id, true)
         // 只有"知道来源"时才记：从文件导入的没有来源，不能把上一次的来源留在同名 id 上。
         if (!source.isNullOrBlank()) setSource(ctx, id, source)
@@ -158,6 +202,7 @@ object Userscripts {
         runCatching { File(dir(ctx), "$id.user.js").delete() }
         setEnabled(ctx, id, false)
         setSource(ctx, id, null)
+        bump()
     }
 
     /** 某个脚本的正文（详情页要预览它）；读不到返回 null。 */

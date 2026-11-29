@@ -2324,6 +2324,15 @@
     <string name="dsh_browser_tab_limit">最多同时打开 %1$d 个标签页</string>
     <string name="dsh_browser_nav_browser_only">只有浏览器模式才能打开外部地址</string>
     <string name="dsh_browser_edit_hint">输入地址</string>
+    <string name="dsh_browser_menu_more">更多</string>
+    <string name="dsh_browser_back">后退</string>
+    <string name="dsh_browser_forward">前进</string>
+    <string name="dsh_browser_reload">刷新</string>
+    <string name="dsh_browser_exit_mode">退出浏览器模式</string>
+    <string name="dsh_browser_downloads">下载</string>
+    <string name="dsh_browser_downloads_empty">还没有下载完成的文件</string>
+    <string name="dsh_browser_downloads_close">关闭</string>
+    <string name="dsh_browser_downloads_open_failed">打不开这个文件（系统里可能没有能处理它的应用）</string>
     <string name="dsh_mode_chroot_denied_open">去配置权限通道</string>
     <string name="dsh_mode_chroot_no_su">本机未检测到 su。chroot 需要先装一个 root 方案（Magisk / KernelSU / APatch 等）</string>
     <string name="dsh_mode_chroot_needs_channel_step">已选 root 通道但尚未生效 —— 去权限通道页看它差在哪一步</string>

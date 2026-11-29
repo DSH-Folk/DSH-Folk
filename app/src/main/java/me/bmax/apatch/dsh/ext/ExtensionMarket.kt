@@ -7,6 +7,7 @@ import kotlinx.coroutines.withContext
 import me.bmax.apatch.BuildConfig
 import me.bmax.apatch.dsh.DshRuntime
 import me.bmax.apatch.dsh.DshSource
+import me.bmax.apatch.dsh.compareVersions
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -37,6 +38,32 @@ data class MarketEntry(
     val downloadUrl: String,
     val sha256: String,
     val minApi: Int,
+)
+
+/**
+ * 一条「可更新」：远端目录里的条目 + 本机已装的那个版本。
+ *
+ * [installedVersion] 单独带出来而不是让界面自己再查一次：判据（远端 > 本机）与展示
+ * （「已装 v1.2 → v1.4」）必须来自同一次比较，否则两者可能对不上。
+ */
+data class MarketUpdate(
+    val entry: MarketEntry,
+    val installedVersion: String,
+)
+
+/**
+ * 一次「检查更新」的结果。
+ *
+ * 为什么把目录与已装表**一起**带回来：界面要同时画「全部条目」和「哪几条可更新」，
+ * 分两次拉会拿到两份可能互相矛盾的快照（用户刚装完一条，第二次拉到的却是旧目录）。
+ *
+ * [updates] 为空**不等于**「已是最新」：只有整个 Result 成功时才成立 —— 网络失败是
+ * 另一种结论（见 [ExtensionMarket.checkUpdates] 的说明）。
+ */
+data class MarketUpdateReport(
+    val entries: List<MarketEntry>,
+    val installed: Map<String, String>,
+    val updates: List<MarketUpdate>,
 )
 
 /**
@@ -280,6 +307,83 @@ object ExtensionMarket {
         runCatching {
             ExtensionRegistry.listInstalled(ctx).associate { it.manifest.id to it.manifest.version }
         }.getOrDefault(emptyMap())
+
+    /**
+     * 远端目录与本地已装版本的**唯一**比较处：远端版本更高才算「可更新」。
+     *
+     * 为什么不用「版本字符串不相等」：那会把**降级**也报成更新（用户手上是 2.0、
+     * 目录里还挂着 1.9 时，界面会劝他"更新"到一个更旧的版本）。判据必须是
+     * 「compareVersions(远端, 本地) > 0」—— 与插件 / 用户脚本 / 运行时同一套比较器。
+     *
+     * 已装但目录里没有的（下架 / 本地装的）不进结果：没有远端版本可比，硬报「可更新」
+     * 就是编造。它们该由扩展页的「移除」处理。
+     */
+    fun updatesOf(entries: List<MarketEntry>, installed: Map<String, String>): List<MarketUpdate> =
+        entries.mapNotNull { entry ->
+            val local = installed[entry.id] ?: return@mapNotNull null
+            if (entry.version.isBlank()) return@mapNotNull null
+            if (compareVersions(entry.version, local) <= 0) return@mapNotNull null
+            MarketUpdate(entry = entry, installedVersion = local)
+        }
+
+    /**
+     * 检查更新：拉目录 + 读已装版本 + 算差集。
+     *
+     * 「查不到」与「已是最新」必须分开：网络失败时返回 [Result.failure]，界面才能说
+     * 「检查失败」，而不是把空列表画成「全部都是最新的」—— 后者是**谎报**，用户会据此
+     * 以为自己在用最新版。（同一条判断在运行时更新检查里已经写过一次，见
+     * DshRuntime.checkRuntimeUpdate 的说明。）
+     *
+     * 阻塞部分在 IO 上跑：installedVersions 要读文件系统，与 [fetchIndex] 同一条规矩。
+     */
+    suspend fun checkUpdates(
+        ctx: Context,
+        url: String = DEFAULT_INDEX_URL,
+    ): Result<MarketUpdateReport> {
+        val entries = fetchIndex(url).getOrElse { return Result.failure(it) }
+        // 目录拉到了：记进进程内缓存，角标（[pendingUpdates]）就不用再联一次网。
+        rememberIndex(entries)
+        return runCatching {
+            // installedVersions 自己吞异常（返回空表）。这里不能在它之后再判空 ——
+            // 空表是「一个都没装」的合法状态，不是失败。
+            val installed = withContext(Dispatchers.IO) { installedVersions(ctx.applicationContext) }
+            MarketUpdateReport(
+                entries = entries,
+                installed = installed,
+                updates = updatesOf(entries, installed),
+            )
+        }.recoverCatching { e ->
+            throw MarketFailure("检查扩展更新失败：" + reasonOf(e), e)
+        }
+    }
+
+    /**
+     * 已安装的扩展里，有哪些在**已知目录**上有更新（纯本地计算，不联网）。
+     *
+     * 用途是扩展页的**角标**：它必须在「打开页面」这一刻就有答案，而联网检查是一次
+     * 网络请求 —— 每次进页面都发一遍既慢又费流量。所以调用方把上次拉到的目录传进来
+     * （见 [lastIndex]）；没有目录时就如实返回空表（角标不亮，而不是猜）。
+     */
+    fun pendingUpdates(ctx: Context, entries: List<MarketEntry>): List<MarketUpdate> =
+        if (entries.isEmpty()) emptyList() else updatesOf(entries, installedVersions(ctx))
+
+    /**
+     * 进程内缓存的最近一次目录。
+     *
+     * 为什么放在 object 里而不是 prefs：目录只是「这次会话里看到的远端状态」，落盘会让
+     * 它跨越版本升级继续存在 —— 那时它可能已经比磁盘上的扩展还旧，角标就会指着一个
+     * 不存在的更新。进程重启后重新拉一次是正确代价。
+     */
+    @Volatile
+    private var cachedIndex: List<MarketEntry> = emptyList()
+
+    /** 最近一次成功拉到的目录（没有就是空表）。给角标这类「不想再联网」的地方用。 */
+    fun lastIndex(): List<MarketEntry> = cachedIndex
+
+    /** 记下这次拉到的目录（[fetchIndex] 成功后由 [checkUpdates] 调用）。 */
+    fun rememberIndex(entries: List<MarketEntry>) {
+        cachedIndex = entries
+    }
 
     // ────────────────────── 以下都是阻塞实现（调用方保证已在 IO 线程） ──────────────────────
 

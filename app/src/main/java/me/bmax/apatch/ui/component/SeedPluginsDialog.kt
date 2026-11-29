@@ -49,6 +49,16 @@ import me.bmax.apatch.dsh.DshRuntime
 internal fun SeedPluginsDialog(
     onConfirm: (keep: Set<String>) -> Unit,
     onSkipAll: () -> Unit,
+    /**
+     * 清单里**已经装在本机**的那些包。
+     *
+     * 用来把「取消勾选」的两种含义分开：
+     *  - 还没装的包取消勾选 = **不装**（下次也不再补装）；
+     *  - 已经装着的包取消勾选 = **卸载意图**（用户是在说「这个我不想要了」）。
+     * 不区分的话，更新场景里取消勾选一个已装插件只会让它「不再补装」，
+     * 而它仍然好端端地跑在容器里 —— 用户看到的勾选框成了摆设。
+     */
+    installed: Set<String> = emptySet(),
 ) {
     val all = remember { DshRuntime.seedPluginList }
     // 默认全选
@@ -83,6 +93,22 @@ internal fun SeedPluginsDialog(
                                     desc,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            // 已装的那几条要说清「取消勾选会发生什么」：
+                            // 同一个勾选框在两种状态下语义不同（不装 vs 卸载），
+                            // 不写出来的话用户会以为取消勾选只是「这次跳过」。
+                            //
+                            // 文案复用既有两条（「已安装」+「卸载」）而不是新造一句：
+                            // core-res 的字符串表不在本任务的写权内，而这里要表达的
+                            // 正是这两个既有词。
+                            if (pkg in installed) {
+                                Text(
+                                    stringResource(CoreR.string.dsh_plugin_installed) +
+                                        " · " +
+                                        stringResource(CoreR.string.dsh_plugin_action_uninstall),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
                                 )
                             }
                         }

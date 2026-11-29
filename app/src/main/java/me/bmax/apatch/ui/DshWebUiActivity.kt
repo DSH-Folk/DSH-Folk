@@ -394,6 +394,20 @@ class DshWebUiActivity : AppCompatActivity() {
     /** 上一次布局回调里 View 的 top，用来去重（同一次布局会被回调多次）。 */
     private var lastLayoutTop = Int.MIN_VALUE
 
+    /**
+     * 上一次布局回调里 WebView 的宽高（px）。**只看 top 是不够的**（#6）。
+     *
+     * 自由窗口（Android 16 小窗拖大、分屏、折叠展开）改的是**宽度**，top 一点没变 ——
+     * 只按 top 去重的话，这类尺寸变化连一次回调都不会走到 [syncInsetsFromLayout]，
+     * 于是：WebView 的合成层还按旧宽度出图，右边空出一条没人画的区域（用户看到的
+     * 「右侧黑边」），或者页面按旧视口排版后被拉伸（「横向溢出」）。
+     *
+     * 初值 -1 而不是 0：0 是一个合法宽度（首次布局前），用 0 会让第一次真实测量
+     * （宽度正好为 0 的退化情况）被误判成「没变」。
+     */
+    private var lastLayoutW = -1
+    private var lastLayoutH = -1
+
     /** 系统状态栏高度（px）。由 Compose 侧写入，[syncInsetsFromLayout] 读取。 */
     @Volatile
     private var statusBarTopPx = 0
@@ -1094,10 +1108,22 @@ class DshWebUiActivity : AppCompatActivity() {
                                 // 才是"窗口被推下去多少"。用 View 的监听而不是 Compose 的
                                 // onGloballyPositioned —— 后者给的是相对窗口的坐标，窗口整体
                                 // 下推时它仍是 0，扣减会完全失效（第一版就是这么错的）。
-                                addOnLayoutChangeListener { _, _, top, _, _, _, _, _, _ ->
-                                    if (top != lastLayoutTop) {
+                                // 去重要同时看**宽高**，不能只看 top（#6）。
+                                //
+                                // 自由窗口里「把小窗拉大」只改宽度：top 不变 → 只看 top 的写法
+                                // 一次都不会触发，WebView 的合成层与页面视口都停在旧宽度上，
+                                // 右边于是留出一条没人绘制的区域（右侧黑边），或者旧视口被
+                                // 横向拉伸（横向溢出）。尺寸变化本身必须也走这条同步路径。
+                                addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+                                    val w = right - left
+                                    val h = bottom - top
+                                    val sizeChanged = w != lastLayoutW || h != lastLayoutH
+                                    if (top != lastLayoutTop || sizeChanged) {
                                         lastLayoutTop = top
+                                        lastLayoutW = w
+                                        lastLayoutH = h
                                         syncInsetsFromLayout()
+                                        if (sizeChanged) notifyViewportResize()
                                     }
                                 }
                                 // 用这个标签自己的初始地址，不是 Activity 那个 url：
@@ -1606,6 +1632,32 @@ class DshWebUiActivity : AppCompatActivity() {
     }
 
     /**
+     * 配置变化（转屏、折叠、自由窗口改尺寸、字体缩放）时重设 WebView 尺寸并通知前端（#6）。
+     *
+     * ## 为什么这里必须显式处理
+     *
+     * manifest 给本 Activity 声明了 `configChanges="orientation|screenSize|screenLayout|
+     * keyboardHidden|uiMode"`，意思是**这些变化不重建 Activity**，由我们自己处理。
+     * 好处是标签、WebView、滚动位置都留着；代价是「尺寸变了」这件事没人替我们做 ——
+     * 系统不会重建 View 树，Compose 会重排，但 WebView 内部的合成层与页面视口
+     * 未必跟着刷新，于是自由窗口拖大后右边留黑边、或内容按旧宽度横向溢出。
+     *
+     * 先把新尺寸量出来写进去重字段，再走同一条 [notifyViewportResize] 路径：
+     * 这样 layout 回调稍后到达时不会重复触发（值已经相等），两条路径也不会各做一套。
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // 让 WebView 按新的窗口尺寸重新测量一次。必须在 super 之后：
+        // 此时 View 树已经拿到新 Configuration，requestLayout 才会算出新尺寸。
+        runCatching { webView?.requestLayout() }
+            .onFailure { Log.w(TAG, "配置变化后 requestLayout 失败", it) }
+        // 尺寸变化 → 页面视口变化 → 必须通知前端重排（否则页面还是旧宽度）。
+        notifyViewportResize()
+        // 内边距也要重算：转屏后状态栏/挖孔/导航栏在哪个边都不一样了。
+        syncInsetsFromLayout()
+    }
+
+    /**
      * 按 WebView 的**屏幕坐标**重算顶部内边距并下发给页面。
      *
      * ## 为什么单独一个函数，而不是在 Compose 里算
@@ -1657,6 +1709,52 @@ class DshWebUiActivity : AppCompatActivity() {
                 insetUpdateScript(cssTop, cssInsetRight, cssInsetBottom, cssInsetLeft),
                 null,
             )
+        }
+    }
+
+    /**
+     * 窗口尺寸变了之后，让 WebView **真的重新测量**并让前端重排一次（#6 / H5）。
+     *
+     * ## 为什么光有 layout 回调还不够
+     *
+     * 自由窗口（Android 16 小窗拖大、分屏、折叠展开）改尺寸时，View 的 layout 已经
+     * 变了，但 WebView 内部有两层不会自动跟上：
+     *
+     *  1. **合成层 / 渲染表面**：WebView 的 Surface 尺寸由它自己按 View 尺寸算，
+     *     在某些 ROM 上要等下一次 requestLayout 才更新。不刷就出现「右边一条没人画的
+     *     黑边」—— 那一条不是页面背景，是根本没被绘制的区域。
+     *  2. **页面视口（CSS px）**：window.innerWidth 变了，但页面里的 flex/grid、
+     *     虚拟列表、canvas 都按旧宽度算过。dsh 前端是聊天界面（虚拟滚动 + 流式渲染），
+     *     不重排就会把旧宽度画出来的内容横向拉伸（「横向溢出」）。
+     *
+     * 两层对应两个动作：requestLayout() + invalidate() 管第 1 层，
+     * 派发一次 resize 事件管第 2 层。**两个都要**，只做其中一个仍会看到其中一种症状。
+     *
+     * ## 为什么派发 resize 而不是调 dsh 自己的什么函数
+     *
+     * dsh 是别人的前端，宿主不该知道它的内部 API（那会在上游改版时静默失效）。
+     * dispatchEvent(new Event('resize')) 是浏览器语义里「视口变了」的标准通知，
+     * 任何正确实现的前端都应当响应它。这也是宿主与页面之间**唯一**需要约定的东西。
+     *
+     * 用 evaluateJavascript 的第三处是有意的：注入脚本（installScripts）与内边距
+     * 数值（insetUpdateScript）是两条既有管道，这里是第三种语义（视口变化），
+     * 混进任何一条都会让那条的判据变得含混。
+     *
+     * **注意**：check-web-shim.js 里 evaluateJavascript 的上限是 **3**，现在正好用满，
+     * 没有放宽、也不该放宽（那条上限防的是「垫片 JS 又贴回 Kotlin」，放宽就退化成
+     * 「记录当前有多少处」）。以后若要再加第四处，必须改设计 —— 合进已有那一处并用
+     * 参数区分，或走 WebMessage，而不是动那个数字。
+     */
+    private fun notifyViewportResize() {
+        val wv = webView ?: return
+        // 必须在主线程：WebView 的方法都有线程亲和性，从 layout 回调里来的是主线程，
+        // 但 onConfigurationChanged 那条路径不一定 —— 统一 post 一次最稳。
+        wv.post {
+            runCatching {
+                wv.requestLayout()
+                wv.invalidate()
+                wv.evaluateJavascript(VIEWPORT_RESIZE_SCRIPT, null)
+            }.onFailure { Log.w(TAG, "viewport resize 通知失败（页面可能仍是旧宽度）", it) }
         }
     }
 
@@ -2112,6 +2210,29 @@ class DshWebUiActivity : AppCompatActivity() {
         /** 尺寸变化时通知页面；脚本还没装上时是空操作（那时由 onPageStarted 补注入）。 */
         internal fun insetUpdateScript(top: Int, right: Int, bottom: Int, left: Int): String =
             "window.__dshFolkInsets&&window.__dshFolkInsets($top,$right,$bottom,$left)"
+
+        /**
+         * 让页面按**新的视口宽度**重排一次（#6 / H5）。
+         *
+         * 只派发 resize 事件，不碰任何 dsh 私有 API：resize 是浏览器语义里「视口变了」的
+         * 标准通知，页面该据此重算布局。宿主与页面之间只有这一条约定。
+         *
+         * 为什么不用 requestAnimationFrame 包一层：resize 处理器本身通常在下一帧执行，
+         * 再包一层只是把重排推迟一帧，而自由窗口拖拽时用户对延迟很敏感。
+         *
+         * 为什么还要读一次 innerWidth 并传给 dsh 的（可选）钩子：dsh 若暴露了
+         * window.__dshFolkOnResize 就用它（一条明确的快路径），没有就只靠 resize 事件。
+         * 用可选调用（&&）而不是无条件调用：没有这个钩子时绝不能抛错。
+         */
+        internal val VIEWPORT_RESIZE_SCRIPT: String = """
+            (function(){
+              try {
+                var w = window.innerWidth, h = window.innerHeight;
+                if (typeof window.__dshFolkOnResize === 'function') { window.__dshFolkOnResize(w, h); }
+                window.dispatchEvent(new Event('resize'));
+              } catch (e) {}
+            })();
+        """.trimIndent()
 
 
 

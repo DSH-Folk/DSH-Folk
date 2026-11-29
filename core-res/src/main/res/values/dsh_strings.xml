@@ -2350,6 +2350,15 @@ Downloads and replaces container system files while preserving sessions, plugins
     <string name="dsh_browser_tab_limit">Up to %1$d tabs at once</string>
     <string name="dsh_browser_nav_browser_only">External addresses only work in browser mode</string>
     <string name="dsh_browser_edit_hint">Enter address</string>
+    <string name="dsh_browser_menu_more">More</string>
+    <string name="dsh_browser_back">Back</string>
+    <string name="dsh_browser_forward">Forward</string>
+    <string name="dsh_browser_reload">Reload</string>
+    <string name="dsh_browser_exit_mode">Exit browser mode</string>
+    <string name="dsh_browser_downloads">Downloads</string>
+    <string name="dsh_browser_downloads_empty">No completed downloads yet</string>
+    <string name="dsh_browser_downloads_close">Close</string>
+    <string name="dsh_browser_downloads_open_failed">Cannot open this file (no app on this device can handle it)</string>
     <string name="dsh_mode_chroot_denied_open">Set up a privilege channel</string>
     <string name="dsh_mode_chroot_no_su">No su found on this device. chroot needs a root solution first (Magisk / KernelSU / APatch, etc.)</string>
     <string name="dsh_mode_chroot_needs_channel_step">The root channel is selected but not active yet — open the privilege-channel page to see which step is missing</string>

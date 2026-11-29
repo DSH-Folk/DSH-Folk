@@ -418,6 +418,73 @@ ok(/File\(d, "\$id\.user\.js"\)\.writeText\(text\)/.test(us) && /setEnabled\(ctx
 ok(/File\(dir\(ctx\), "\$id\.user\.js"\)\.delete\(\)/.test(us) && /setEnabled\(ctx, id, false\)/.test(us),
   "删 = 删文件 + 从启用名单里去掉");
 
+// ── task-14 #13：装 / 卸 / 更新之后界面自动刷新 ─────────────────────────────
+//
+// 这条钉的是**响应式信号**，不是"有没有 StateFlow 这个词"。
+// 之前真出过的假绿形态：Userscripts 里声明了一个 StateFlow，但 install/remove 里
+// 一次都没 emit —— 界面订阅着它，永远等不到变化，用户装完脚本列表还是空的，
+// 而断言（只查 StateFlow 出现过）照样绿。
+{
+  const usCode = us
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((l) => l.replace(/(^|\s)\/\/.*$/, ""))
+    .join("\n");
+
+  // a. 信号本身：StateFlow + 只读视图（asStateFlow 是"外部不能直接改"的保证）。
+  ok(/private val _changes = MutableStateFlow\(/.test(usCode),
+    "#13 缺 Userscripts._changes（MutableStateFlow）：装/卸/更新后没有可订阅的变更信号");
+  ok(/val changes: StateFlow<Long> get\(\) = _changes\.asStateFlow\(\)/.test(usCode),
+    "#13 changes 不是 asStateFlow() 暴露的只读 StateFlow（外部能直接改就等于信号没有所有者）");
+
+  // b. 每个改动了落盘状态的原语都必须 emit。**逐个函数体**查，不查全文 ——
+  //    全文查的话，只要 setEnabled 里有一次 bump()，install/remove 漏掉也会绿。
+  const bodyOf = (name) => {
+    const i = usCode.indexOf("fun " + name + "(");
+    if (i < 0) return "";
+    // 函数体到下一个成员函数声明为止（本文件的原语都是 4 空格缩进的成员函数）
+    const rest = usCode.slice(i + 1);
+    const m = rest.match(/\n    (?:private |internal |suspend )*fun /);
+    return m ? usCode.slice(i, i + 1 + m.index) : usCode.slice(i);
+  };
+  for (const fn of ["setEnabled", "install", "remove"]) {
+    const body = bodyOf(fn);
+    ok(body.length > 0, `#13 找不到 Userscripts.${fn}()（断言失去了锚点）`);
+    ok(/\bbump\(\)/.test(body),
+      `#13 Userscripts.${fn}() 没有 bump()：这条路径改完之后界面不会刷新`);
+  }
+  // update() 是组合动作（install + remove + setEnabled），不该自己再 bump 一次；
+  // 但它的分支必须真的落到上面那些原语上，否则"更新完不刷新"。
+  const upd = bodyOf("update");
+  ok(/install\(ctx, text/.test(upd) || /remove\(ctx, id\)/.test(upd),
+    "#13 Userscripts.update() 没走 install/remove 原语：更新完不会触发任何信号");
+
+  // c. 界面侧必须**订阅**它。只声明信号不订阅 = 白做。
+  const scr = screen
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((l) => l.replace(/(^|\s)\/\/.*$/, ""))
+    .join("\n");
+  ok(/Userscripts\.changes\.collectAsStateWithLifecycle\(\)/.test(scr),
+    "#13 UserscriptsScreen 没订阅 Userscripts.changes：装完/更新完列表不会自动刷新");
+  ok(/LaunchedEffect\(scriptChanges\)/.test(scr),
+    "#13 订阅到了但没把信号接到重读上（LaunchedEffect 的 key 必须是那个信号）");
+  // 重读必须真的重读列表，而不是只把信号收下。
+  const le = (() => {
+    const i = scr.indexOf("LaunchedEffect(scriptChanges)");
+    return i >= 0 ? scr.slice(i, i + 400) : "";
+  })();
+  ok(/Userscripts\.list\(context\)/.test(le),
+    "#13 LaunchedEffect(scriptChanges) 里没有重读 Userscripts.list()：信号收到了但列表不变");
+
+  // d. object 在没有 Activity 时也必须能安全持有：不能持有 Context / Activity 引用。
+  //    StateFlow<Long> 只是内存里的一个数字，这条靠"信号的值类型"钉住。
+  ok(/MutableStateFlow\(0L\)/.test(usCode),
+    "#13 信号不是 MutableStateFlow(0L)：值类型必须是纯数据（持有 Context/Activity 的 object 会泄漏）");
+  ok(!/MutableStateFlow<\s*(Context|android\.content\.Context)\s*>/.test(usCode),
+    "#13 信号值类型是 Context：Userscripts 是进程级 object，持有 Activity/Context 必然泄漏");
+}
+
 // ── 注入管道：内置（WebScripts.kt 的注册表）与导入的脚本走同一条路 ──
 const webScripts = read("app/src/main/java/me/bmax/apatch/dsh/WebScripts.kt");
 

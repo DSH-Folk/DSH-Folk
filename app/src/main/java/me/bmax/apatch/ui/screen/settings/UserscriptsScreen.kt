@@ -58,6 +58,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.generated.destinations.ScriptMarketScreenDestination
@@ -285,7 +286,18 @@ internal fun UserscriptsContent(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // 列表的事实来源是磁盘 + prefs，没有可观察的数据流；但**改动**有信号了
+    // （Userscripts.changes，见那边的 KDoc）。所以这里把信号当 key 重读，而不是让每个
+    // 动作之后各自 reload 自己这一份 —— 后者只能刷新"我这一页"，在脚本市场页装完
+    // 回到这一页时列表还是旧的（真机就是这样：必须切走再切回来）。
+    //
+    // 首帧仍然同步读一次：异步首读会让「我有脚本」的页面先闪一下空态。
+    val scriptChanges by Userscripts.changes.collectAsStateWithLifecycle()
     var scripts by remember { mutableStateOf(Userscripts.list(context)) }
+    LaunchedEffect(scriptChanges) {
+        // 读盘不能挂在主线程上（与详情预览那条路同一条规矩）。
+        scripts = withContext(Dispatchers.IO) { Userscripts.list(context) }
+    }
     // 内置那两条有开关的：勾选状态取**当前生效值**（compat 在 auto 下就是按内核算出来的结果）。
     // 拨动即落成 on / off —— auto 这一档只在设置页选，这里不重复表达三态。
     // 兼容垫片的档位：auto / on / off。**只在这一页选**（功能设置里那两行已收起）。

@@ -184,10 +184,12 @@ jobs:
           node tools/check-args.js
           node tools/check-autostart.js
           node tools/check-market.js
+          node tools/check-market-update.js
           node tools/check-web-permissions.js
           node tools/check-mic-session.js
           node tools/check-a11y-own.js
           node tools/check-runtime-card.js
+          node tools/check-browser-bar.js
           node tools/check-runtime-naming.js
           node tools/check-launcher-icon.js
           node tools/check-workflow.js

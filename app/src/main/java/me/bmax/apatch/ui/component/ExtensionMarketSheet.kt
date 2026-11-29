@@ -29,6 +29,8 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -59,8 +61,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.bmax.apatch.R
+import me.bmax.apatch.dsh.compareVersions
+import me.bmax.apatch.dsh.ext.ExtensionEngine
 import me.bmax.apatch.dsh.ext.ExtensionMarket
 import me.bmax.apatch.dsh.ext.MarketEntry
+import me.bmax.apatch.dsh.ext.MarketUpdate
 import me.bmax.apatch.res.R as CoreR
 
 /**
@@ -99,6 +104,11 @@ fun ExtensionMarketSheet(
 
     var loading by remember { mutableStateOf(true) }
     var entries by remember { mutableStateOf<List<MarketEntry>>(emptyList()) }
+    // 「可更新」清单一起来自同一次快照（见 ExtensionMarket.checkUpdates）：
+    // 分两次取会拿到两份可能互相矛盾的数据，界面就会同时显示「已安装」和「可更新」。
+    var updates by remember { mutableStateOf<List<MarketUpdate>>(emptyList()) }
+    // 一键更新进行中。与 installingId 分开：那个是「哪一条在装」，这个是「整批在跑」。
+    var updatingAll by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     // 安装结果分成两条：以前失败原因也塞进同一条 message 用主色显示，
     // 蓝色的一行「校验失败：文件可能被篡改」看起来像成功提示。
@@ -122,6 +132,16 @@ fun ExtensionMarketSheet(
     }
 
     /**
+     * 用当前这份目录 + 已装表重算「可更新」清单（纯本地比较，不再联网）。
+     *
+     * 装完一条之后必须调它：可更新清单是**派生值**，不重算的话角标会一直比实际多一条，
+     * 用户点进「全部更新」还会再装一遍已经装好的那个。
+     */
+    fun recomputeUpdates() {
+        updates = ExtensionMarket.updatesOf(entries, installed)
+    }
+
+    /**
      * 拉目录。失败**不清空已有列表**：刷新失败时用户手上那份目录仍然是有用的，
      * 清掉只会让他觉得「刚才还能看到的东西没了」。
      */
@@ -129,9 +149,20 @@ fun ExtensionMarketSheet(
         loading = true
         error = ""
         scope.launch {
-            ExtensionMarket.fetchIndex().fold(
-                onSuccess = { entries = it; error = "" },
-                onFailure = { error = it.message ?: it.javaClass.simpleName },
+            // 用 checkUpdates 而不是 fetchIndex：一次请求同时拿到「目录」与「哪几条可更新」。
+            // 分两次取的话，两次之间的网络失败会让角标与列表各说各话。
+            ExtensionMarket.checkUpdates(context).fold(
+                onSuccess = { report ->
+                    entries = report.entries
+                    installed = report.installed
+                    updates = report.updates
+                    error = ""
+                },
+                onFailure = {
+                    // 失败时**不清空**可更新清单：手上那份目录仍然有效，清掉会让角标
+                    // 在「刷新失败」之后突然消失，看起来像"更新被自动装掉了"。
+                    error = it.message ?: it.javaClass.simpleName
+                },
             )
             loading = false
         }
@@ -158,15 +189,72 @@ fun ExtensionMarketSheet(
             ExtensionMarket.install(context, entry).fold(
                 onSuccess = { mf ->
                     message = context.getString(CoreR.string.dsh_ext_market_done, mf.name)
+                    // 标「本次会话装过这个 **id**」：更新场景下它本来就在启动快照里、也还启用着，
+                    // ExtensionEngine.needsRestart 的两条判据都不会命中 —— 不标的话卡片上
+                    // 不会出现「待重启」，用户会以为新版本已经生效了。
+                    // 必须用 id：界面侧传给 onInstalled 的是显示名，拿名字去标永远标不上。
+                    ExtensionEngine.markSessionMutated(mf.id)
                     onInstalled(mf.name)
-                    // 装完立刻重读已装表：那一行要从「安装」翻成 ✓，不能等下次开弹层
+                    // 装完立刻重读已装表 + 重算可更新清单：那一行要从「安装」翻成 ✓，
+                    // 并且这个条目要从「可更新」角标里消失（否则角标会一直比实际多一条）。
                     refreshInstalled()
+                    recomputeUpdates()
                 },
                 onFailure = { e ->
                     failure = e.message ?: e.javaClass.simpleName
                 },
             )
             installingId = null
+        }
+    }
+
+    /**
+     * 一键更新：把 [updates] 里的每一条依次装上。
+     *
+     * 为什么**串行**而不是并发：并发下载只会让每条都更慢（同一条镜像线路被自己挤），
+     * 而且 ExtensionMarket.install 的临时目录是按 id 分的，并发本身没问题，但进度与失败
+     * 原因会交错，用户看不懂「哪条失败了」。串行慢一点，但每一句提示都指得准。
+     *
+     * 失败**不中断**整批：一条装不上（比如它的 minAppVersion 比宿主高）不该让后面几条
+     * 也白等 —— 最后一次性把失败原因摆出来。
+     */
+    fun updateAll() {
+        if (updatingAll || installingId != null) return
+        val batch = updates.map { it.entry }
+        if (batch.isEmpty()) return
+        updatingAll = true
+        message = ""
+        failure = ""
+        scope.launch {
+            val done = ArrayList<String>(batch.size)
+            val failed = ArrayList<String>(batch.size)
+            for (entry in batch) {
+                installingId = entry.id
+                val r = ExtensionMarket.install(context, entry)
+                r.fold(
+                    onSuccess = { mf ->
+                        done += mf.name
+                        // 与单条安装同一处标记（见 doInstall）：批量更新更要标，
+                        // 否则用户更看不出「哪些其实还没生效」。
+                        ExtensionEngine.markSessionMutated(mf.id)
+                    },
+                    onFailure = { e ->
+                        failed += entry.name + "：" + (e.message ?: e.javaClass.simpleName)
+                    },
+                )
+            }
+            installingId = null
+            updatingAll = false
+            refreshInstalled()
+            recomputeUpdates()
+            // 成功一条就报一次「装完了，重启生效」：批量更新完不提示重启，
+            // 用户会以为已经在跑新版本（与单条安装同一句话，不另造文案）。
+            if (done.isNotEmpty()) {
+                message = context.getString(CoreR.string.dsh_ext_market_done, done.joinToString("、"))
+                onInstalled(done.joinToString("、"))
+            }
+            // 失败要如实说：一条都没成功时 message 是空的，界面只剩这行红字。
+            if (failed.isNotEmpty()) failure = failed.joinToString("；")
         }
     }
 
@@ -211,6 +299,40 @@ fun ExtensionMarketSheet(
                     }
                 },
                 actions = {
+                    // 一键更新：只在**真的**有可更新条目时出现。
+                    //
+                    // 角标（Badge）而不是一行说明文字：顶栏这个位置放不下「3 个扩展有新版本」，
+                    // 而数字角标是「有 N 件待办」在移动端最省地方的说法。数字来自同一次
+                    // checkUpdates 快照，装完一条就重算（见 recomputeUpdates）—— 不会残留。
+                    if (updates.isNotEmpty()) {
+                        BadgedBox(
+                            badge = {
+                                Badge {
+                                    Text(updates.size.toString())
+                                }
+                            },
+                        ) {
+                            IconButton(
+                                onClick = { updateAll() },
+                                // 批量更新期间禁用：再点一次会把同一批又排一遍，
+                                // 而 pnpm 并发装同一个包只会互相踩（见 updateAll 的串行说明）。
+                                enabled = !loading && !updatingAll && installingId == null,
+                            ) {
+                                if (updatingAll) {
+                                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(
+                                        Icons.Outlined.SystemUpdate,
+                                        // 读屏名说清「按下去会发生什么」：只说「可更新」是个状态，
+                                        // 不是动作，而这里是一颗按钮。
+                                        contentDescription = stringResource(
+                                            CoreR.string.dsh_ext_market_update,
+                                        ) + " (" + updates.size + ")",
+                                    )
+                                }
+                            }
+                        }
+                    }
                     IconButton(onClick = { reload() }, enabled = !loading) {
                         Icon(
                             Icons.Outlined.Refresh,
@@ -377,9 +499,12 @@ private fun MarketRow(
     onOpenDetail: () -> Unit,
     onInstall: () -> Unit,
 ) {
-    // 已装的版本与目录里的不同才算「可更新」：只按 id 判断会把「装了旧版」也显示成已安装，
-    // 用户就再也不会去点它。
-    val upToDate = installedVersion != null && installedVersion == entry.version
+    // 「已是最新」的判据与角标**同一处**（ExtensionMarket.updatesOf 用的是同一个比较器）：
+    // 只按 id 判断会把「装了旧版」也显示成已安装，用户就再也不会去点它；
+    // 而用「版本字符串相等」会把**降级**也算成可更新（本机 2.0、目录里还挂着 1.9 时，
+    // 界面会劝用户"更新"到一个更旧的版本）。
+    val upToDate = installedVersion != null &&
+        compareVersions(entry.version, installedVersion) <= 0
     Card(
         onClick = onOpenDetail,
         modifier = Modifier.fillMaxWidth(),
@@ -496,7 +621,9 @@ private fun MarketDetailSheet(
     onInstall: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val upToDate = installedVersion != null && installedVersion == entry.version
+    // 与 MarketRow / ExtensionMarket.updatesOf 同一个判据（见那两处的说明）。
+    val upToDate = installedVersion != null &&
+        compareVersions(entry.version, installedVersion) <= 0
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(

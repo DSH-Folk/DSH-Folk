@@ -659,6 +659,186 @@ must(!exists("app/src/main/java/me/bmax/apatch/dsh/ext/ExtensionBootPipeline.kt"
   must(/ExtensionServiceRegistry\.resolve\(/.test(sr), "取值仍走覆写表（扩展可整块替换）");
 }
 
+// ── task-14 #10：预装插件弹窗时机 + 差集卸载 ────────────────────────────────
+//
+// 三个坑，每一个都曾经"看着对但没用"：
+//   a. 弹窗时机：在「点安装」那一刻就弹 —— 用户还没同意下载 150MB，先被问要不要装插件；
+//   b. 差集卸载：取消勾选只写进 skipped（"以后别补装"），已装的那个照样跑在容器里；
+//   c. 卸载时机：在勾选框的 onConfirm 里直接卸 —— 那一刻安装正握着 bootMutex，两边互相卡。
+// 所以断言钉的是「谁守着谁」与「差集怎么算」，不是"这些词出现过"。
+{
+  const home = read("app/src/main/java/me/bmax/apatch/ui/screen/HomeDsh.kt");
+  const homeCode = home
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split(String.fromCharCode(10))
+    .map((l) => l.replace(/(^|\s)\/\/.*$/, ""))
+    .join(String.fromCharCode(10));
+  const seedDlg = read("app/src/main/java/me/bmax/apatch/ui/component/SeedPluginsDialog.kt");
+  const seedCode = seedDlg
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split(String.fromCharCode(10))
+    .map((l) => l.replace(/(^|\s)\/\/.*$/, ""))
+    .join(String.fromCharCode(10));
+
+  // a. 时机：onInstall（点安装按钮）里**不许**直接置起 showSeedAsk。
+  //    只查"showSeedAsk 出现过"的话，正是那个坏实现（在 onInstall 里置起）会绿。
+  const onInstallBody = (() => {
+    const i = homeCode.indexOf("onInstall = {");
+    return i >= 0 ? homeCode.slice(i, i + 600) : "";
+  })();
+  must(onInstallBody.length > 0, "#10 找不到 DshHeroCard 的 onInstall（断言失去了锚点）");
+  must(!/showSeedAsk\s*=\s*true/.test(onInstallBody),
+    "#10 onInstall 里直接弹预装框：用户还没同意下载运行时，先被问要不要装插件");
+  must(/showInstallConfirm\s*=\s*true/.test(onInstallBody),
+    "#10 onInstall 没有先弹「下载运行时」的告知");
+  // 必须在**安装确认**的 confirmButton 里才置起（这是 #10 的核心时序）。
+  // 结束锚点用下一个 if 块（注释已被剥掉，不能用注释当锚点）。
+  const confirmBody = (() => {
+    const i = homeCode.indexOf("if (showInstallConfirm) {");
+    const j = homeCode.indexOf("LaunchedEffect(showSeedAsk)", i);
+    return i >= 0 && j > i ? homeCode.slice(i, j) : "";
+  })();
+  must(confirmBody.length > 0, "#10 找不到安装确认弹窗那一段");
+  must(/showSeedAsk = true/.test(confirmBody) && /DshRuntime\.updateRuntime\(/.test(confirmBody),
+    "#10 预装框不是在「用户确认安装」之后弹的（必须在确认按钮里，且与 updateRuntime 同处）");
+
+  // b. 差集：卸载目标 = 已装 ∩ 清单 - 勾选的。
+  must(/installed: Set<String>/.test(seedCode),
+    "#10 SeedPluginsDialog 没接收「已装」集合：分不清「没装」与「装了但用户不要了」");
+  must(/seedToUninstall = seedInstalled - keep/.test(homeCode),
+    "#10 取消勾选没有算成卸载意图（应为 seedInstalled - keep）：已装的会继续留在容器里");
+  // 必须在 **onSkipAll 自己的函数体**里查：只写 `seedToUninstall = seedInstalled\b` 的话，
+  // onConfirm 里的 `seedInstalled - keep` 会一并命中（变异实测过：删掉 onSkipAll 那一行仍绿）。
+  const skipAllBody = (() => {
+    const i = homeCode.indexOf("onSkipAll = {");
+    return i >= 0 ? homeCode.slice(i, i + 400) : "";
+  })();
+  must(skipAllBody.length > 0, "#10 找不到 SeedPluginsDialog 的 onSkipAll（断言失去了锚点）");
+  must(/seedToUninstall = seedInstalled\s*\n/.test(skipAllBody),
+    "#10 「全部跳过」没有把已装的算进卸载目标");
+  // 必须真的去卸，而不是只把集合记下来。
+  const unBody = (() => {
+    const i = homeCode.indexOf("seedToUninstall.isNotEmpty()");
+    return i >= 0 ? homeCode.slice(i, i + 1200) : "";
+  })();
+  must(unBody.length > 0, "#10 没有消费 seedToUninstall 的那一段（卸载意图只记不做）");
+  must(/DshPluginRepo\.uninstall\(/.test(unBody),
+    "#10 差集卸载没有真的调 DshPluginRepo.uninstall()：勾选框成了摆设");
+  // c. 时机：卸载必须在安装落定之后（否则与 bootMutex 互相卡）。
+  must(/seedToUninstall\.isNotEmpty\(\) && installSettled/.test(homeCode),
+    "#10 差集卸载没有等安装落定（installSettled）：会和 bootMutex 抢锁，两边都卡住");
+  must(/seedToUninstall = emptySet\(\)/.test(unBody),
+    "#10 卸载目标没被消费掉：每次重组都会再卸一遍");
+  // 「已装」的读取必须避开首次安装（那时容器还没解压完，读它必然等满超时）。
+  must(/if \(!state\.installed\) \{/.test(homeCode),
+    "#10 首次安装时仍去容器里读已装预装包：那一刻容器还没就绪，命令会等满超时");
+}
+
+// ── task-14 #1：扩展检查更新 / 一键更新 ─────────────────────────────────
+//
+// 这一组钉的是**判据**而不是"有没有这个词"。真出过的两类假绿：
+//   1. 只查 `installedVersions` 出现过 —— 而它原本就存在（装了什么都读得到），
+//      与"能不能判出可更新"毫无关系；
+//   2. 只查 `markSessionMutated` 出现过 —— 界面上传的是**显示名**，
+//      拿名字去标永远标不上，卡片不会显示「待重启」，但断言照样绿。
+// 所以每条都钉住「比较器 + 参数 + 调用位置」。
+{
+  const market = read(EXT + "ExtensionMarket.kt");
+  // 去掉注释再判：这些文件里 KDoc 大量引用函数名（正是为了解释「为什么这样做」），
+  // 不剥的话「写了个错的实现 + 注释里提了正确写法」也会绿。
+  const marketCode = market
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split(String.fromCharCode(10))
+    .map((l) => l.replace(/(^|\s)\/\/.*$/, ""))
+    .join(String.fromCharCode(10));
+
+  // 1a. 「可更新」的判据必须是**版本比较**，不能是字符串不等。
+  //     字符串不等会把降级也算成更新（本机 2.0、目录里挂着 1.9 → 劝用户"更新"到更旧）。
+  must(/fun updatesOf\(entries: List<MarketEntry>, installed: Map<String, String>\): List<MarketUpdate>/.test(marketCode),
+    "#1 缺 ExtensionMarket.updatesOf()：远端目录与本地已装版本的比较必须只有一处");
+  const updBody = (() => {
+    const i = marketCode.indexOf("fun updatesOf(");
+    const j = marketCode.indexOf("suspend fun checkUpdates(");
+    return i >= 0 && j > i ? marketCode.slice(i, j) : "";
+  })();
+  must(updBody.length > 0, "#1 找不到 updatesOf 的函数体（断言失去了锚点）");
+  // 钉**确切方向**而不是"用了比较器"：把 <= 0 翻成 < 0 就是"同版本也报可更新"
+  // （角标永远亮着、一键更新每次都重装一遍）；翻成 >= 0 则是"永远没有更新"。
+  // 只查 compareVersions 出现过的话，这两种翻转都看不出来。
+  must(/if \(compareVersions\(entry\.version, local\) <= 0\) return@mapNotNull null/.test(updBody),
+    "#1 updatesOf 的判据不是「compareVersions(远端, 本地) <= 0 → 不算更新」：字符串不等会把降级报成更新，翻转不等号会让角标常亮或永不亮");
+  must(!/entry\.version\s*!=\s*local/.test(updBody),
+    "#1 updatesOf 用「版本字符串不等」判可更新：降级会被当成更新");
+  // 已装但目录里没有的不能凭空报可更新（没有远端版本可比）
+  must(/installed\[entry\.id\] \?: return@mapNotNull null/.test(updBody),
+    "#1 updatesOf 没有先确认「目录里有这一条、本机也装着」：会给下架的扩展编造更新");
+
+  // 1b. 「查不到」与「已是最新」必须分开：checkUpdates 失败要 Result.failure。
+  //     把网络失败吞成空列表 = 界面说"已是最新"，那是谎报。
+  must(/suspend fun checkUpdates\(/.test(marketCode),
+    "#1 缺 ExtensionMarket.checkUpdates()：检查更新要一次拿到目录与已装表");
+  const chkBody = (() => {
+    const i = marketCode.indexOf("suspend fun checkUpdates(");
+    const j = marketCode.indexOf("fun pendingUpdates(");
+    return i >= 0 && j > i ? marketCode.slice(i, j) : "";
+  })();
+  must(chkBody.length > 0, "#1 找不到 checkUpdates 的函数体");
+  must(/fetchIndex\(url\)\.getOrElse \{ return Result\.failure\(it\) \}/.test(chkBody),
+    "#1 checkUpdates 把目录拉取失败吞掉了：网络失败会被画成「已是最新」（谎报）");
+  must(/MarketUpdateReport\(/.test(chkBody), "#1 checkUpdates 没有返回目录+已装+差集这一份快照");
+
+  // 1c. 界面侧：装完之后必须用 **id** 标「本次会话装过」，并且重算可更新清单。
+  const sheet = read("app/src/main/java/me/bmax/apatch/ui/component/ExtensionMarketSheet.kt");
+  const sheetCode = sheet
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split(String.fromCharCode(10))
+    .map((l) => l.replace(/(^|\s)\/\/.*$/, ""))
+    .join(String.fromCharCode(10));
+  // 关键：markSessionMutated 的参数必须是 manifest 的 id（mf.id），不是名字。
+  // 传名字的话永远标不上 —— 而「标不上」在界面上表现为"更新完没有待重启提示"，
+  // 一个只查"出现过 markSessionMutated"的断言完全看不出来。
+  // **按函数体**查，不查全文：两个安装入口（单条 doInstall / 批量 updateAll）各要标一次。
+  // 查全文的话，只要其中一处标了，另一处漏掉也照样绿（变异实测过：删掉 doInstall 那行，
+  // 全文匹配仍然命中 updateAll 里的那一行 —— 假绿）。
+  const doInstallBody = (() => {
+    const i = sheetCode.indexOf("fun doInstall(");
+    const j = sheetCode.indexOf("fun updateAll(");
+    return i >= 0 && j > i ? sheetCode.slice(i, j) : "";
+  })();
+  must(doInstallBody.length > 0, "#1 找不到 doInstall 的函数体（断言失去了锚点）");
+  must(/ExtensionEngine\.markSessionMutated\(mf\.id\)/.test(doInstallBody),
+    "#1 市场单条装完没标 markSessionMutated(mf.id)：更新后卡片不会显示「待重启」（用显示名标不上）");
+  must(!/markSessionMutated\([^)]*\bname\b/.test(sheetCode),
+    "#1 markSessionMutated 被传了显示名：待重启判据用的是 id，传名字永远标不上");
+  // 一键更新必须真的遍历那批条目去装（只把 updatingAll 置 true 是个空壳）
+  must(/fun updateAll\(\)/.test(sheetCode), "#1 缺一键更新入口 updateAll()");
+  const allBody = (() => {
+    const i = sheetCode.indexOf("fun updateAll(");
+    const j = sheetCode.indexOf("LaunchedEffect(Unit)");
+    return i >= 0 && j > i ? sheetCode.slice(i, j) : "";
+  })();
+  must(allBody.length > 0, "#1 找不到 updateAll 的函数体");
+  must(/for \(entry in batch\)/.test(allBody) && /ExtensionMarket\.install\(context, entry\)/.test(allBody),
+    "#1 updateAll 没有逐条真装（只置 updatingAll 标志是个空壳）");
+  must(/ExtensionEngine\.markSessionMutated\(mf\.id\)/.test(allBody),
+    "#1 updateAll 装完没标 sessionMutated(mf.id)：批量更新后看不到「待重启」");
+  // 角标数字必须来自 updates（派生值），并且装完要重算，否则会一直比实际多一条。
+  must(/if \(updates\.isNotEmpty\(\)\)/.test(sheetCode) && /Badge \{/.test(sheetCode),
+    "#1 没有「可更新」角标：用户看不出有更新");
+  must(/fun recomputeUpdates\(\)/.test(sheetCode) &&
+    /updates = ExtensionMarket\.updatesOf\(entries, installed\)/.test(sheetCode),
+    "#1 装完没有重算可更新清单：角标会一直残留（比实际多一条）");
+  // 两个安装入口**各自**都要重算：只查其中一处的话，另一处漏掉也绿
+  // （变异实测过：删掉 updateAll 里的那一行，全局匹配仍命中 doInstall 的 —— 假绿）。
+  must(/recomputeUpdates\(\)/.test(doInstallBody), "#1 单条装完没有调 recomputeUpdates()");
+  must(/recomputeUpdates\(\)/.test(allBody), "#1 一键更新装完没有调 recomputeUpdates()：角标会残留");
+  // 「已是最新」的判据也要是版本比较：字符串相等会把降级算成可更新。
+  must(/val upToDate = installedVersion != null &&\s*\n\s*compareVersions\(entry\.version, installedVersion\) <= 0/.test(sheet),
+    "#1 MarketRow/MarketDetailSheet 的「已是最新」仍在用字符串相等：降级会被显示成可更新");
+  must(!/upToDate = installedVersion != null && installedVersion == entry\.version/.test(sheet),
+    "#1 还留着「版本字符串相等 = 已是最新」的旧判据（降级会被当成可更新）");
+}
+
 // 单测：Batch B 的验收要求
 must(exists("ext-api/src/test/java/me/bmax/apatch/dsh/ext/ExtensionServiceRegistryTest.kt"),
   "有 ExtensionServiceRegistry 的单元测试");
