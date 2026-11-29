@@ -377,7 +377,26 @@ jobs:
             if [ -n "$FILES" ] && [ "$FILES" != "0" ]; then
               printf '\n<sub>%s 个文件改动</sub>\n' "$FILES"
             fi
-          } > notes.md
+          } > notes.raw.md
+
+          # ── 把 `@word` 包成行内代码，防止被 GitHub 当成用户提及 ──
+          #
+          # 踩过的坑：说明里写 `@grant` / `@require`（油猴注解名），GitHub 把 @xxx
+          # 解析成**真实的用户提及** —— github.com/grant 与 github.com/require 都是
+          # 真实存在的无关用户，于是他们被自动列进 release 页的 Contributors 区块。
+          # 提交标题里的 `@Composable` 同理（github.com/composable）。
+          #
+          # 后果不只是难看：那些人会收到与自己无关的通知，而 release 页的
+          # Contributors 名单也不再反映真实贡献者。
+          #
+          # 修法：把 `@` 后跟 ASCII 标识符的形态包成行内代码。行内代码里的 @ 不解析提及，
+          # 显示效果也更好（这些本来就是注解名，该用等宽字体）。
+          #
+          # 只处理"@ + ASCII 标识符"：
+          #  - 中文里的全角 ＠ 不受影响
+          #  - 已经是 `\`@xxx\`` 的（行内代码里）会被下面的负向断言跳过，
+          #    否则会套成双层反引号
+          sed -E 's/(^|[^`[:alnum:]_])(@[A-Za-z][A-Za-z0-9_-]*)/\1`\2`/g' notes.raw.md > notes.md
           gh release create "$TAG" \
             --title "DSH-Folk ${{ steps.v.outputs.name }}" \
             --notes-file notes.md \
