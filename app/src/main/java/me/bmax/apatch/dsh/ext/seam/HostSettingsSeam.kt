@@ -41,6 +41,9 @@ internal class HostSettingsSeam(private val ctx: Context) : SettingsSeam {
         // browserMode 有专用读取函数，走它而不是直读 prefs：
         // 它的判据是「用户开了 || 有扩展要求浏览器模式」，比 prefs 里那个布尔值复杂。
         SettingsKeys.BROWSER_MODE -> DshEnv.browserMode(app)
+        // 只读：它由「有已启用扩展声明 host:webview-debug」推导，不是用户开关。
+        // 直接写 prefs 会和 ExtensionCaps 打架（用户改了开关，下次能力重算又被覆盖）。
+        SettingsKeys.WEBVIEW_DEBUG -> DshEnv.webviewDebug(app)
         // 镜像勾选走 DshSource：它做了「老设置迁移」和「过滤已下线线路」，
         // 自己读 prefs 会绕过这两件事，表现为用户升级后勾选被无声重置。
         SettingsKeys.MIRRORS -> DshSource.enabledMirrors()
@@ -60,6 +63,11 @@ internal class HostSettingsSeam(private val ctx: Context) : SettingsSeam {
                     ?: throw IllegalArgumentException("mirrors 需要 Set<String>，收到 " + typeName(value))
                 DshSource.setEnabledMirrors(ids)
             }
+            SettingsKeys.WEBVIEW_DEBUG ->
+                throw IllegalArgumentException(
+                    "webviewDebug 是只读推导值（由已启用扩展的 host:webview-debug 声明决定），" +
+                        "不能直接写。请通过扩展能力授权流程改变它。",
+                )
             SettingsKeys.BROWSER_MODE -> {
                 val on = value as? Boolean
                     ?: throw IllegalArgumentException("browserMode 需要 Boolean，收到 " + typeName(value))

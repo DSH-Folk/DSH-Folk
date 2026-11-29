@@ -134,6 +134,22 @@ object SettingsKeys {
     /** 是否自动启动 DSH。Boolean。 */
     const val AUTOSTART = "dsh.autostart"
 
+    /**
+     * WebView 调试通道是否开启。Boolean，**只读**。
+     *
+     * 它不是一个用户开关，而是**推导值**：`ExtensionCaps.hasWebviewDebug(ctx)` ——
+     * 「有已启用的扩展声明了 host:webview-debug」。所以：
+     *
+     * - [SettingsSeam.get] 能读到它
+     * - [SettingsSeam.set] 会抛 `IllegalArgumentException`
+     * - [SettingsSeam.typeOf] 返回 null（这就是扩展判断「能不能写」的依据）
+     *
+     * 为什么要登记一个不可写的键：扩展自实现设置页时需要**显示**这一项的状态
+     * （用户会问「调试通道开了吗」）。不登记的话它只能硬编码字符串去读，那会漂移。
+     * 而登记了并让 typeOf 返回 null，扩展就能画出「只读 + 说明」而不是一个点了抛异常的假开关。
+     */
+    const val WEBVIEW_DEBUG = "dsh.webviewDebug"
+
     /** 外观主题模式。Int（0=跟随系统 1=浅色 2=深色）。 */
     const val THEME_MODE = "dsh.themeMode"
 
