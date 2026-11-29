@@ -27,4 +27,15 @@ interface SeamProvider {
     val backup: BackupSeam?
     val themeBackup: ThemeBackupSeam?
     val nativeBridge: NativeBridgeSeam?
+
+    /**
+     * 扩展自实现管理页所需的能力（列举/启停/更新/卸载 + 设置读写）。
+     *
+     * 可空：它要 Context、要网络、要读目录，宿主还没就绪时给 null，
+     * 扩展据此降级成「管理功能暂不可用」而不是崩。
+     *
+     * 加在最后而不是插在中间：这个接口的实现者不止宿主一个（测试里有假实现），
+     * 新字段放末尾能让那些实现少改一处。
+     */
+    val admin: AdminSeam?
 }

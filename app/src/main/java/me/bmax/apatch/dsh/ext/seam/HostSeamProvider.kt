@@ -18,4 +18,5 @@ internal class HostSeamProvider(ctx: Context) : SeamProvider {
     override val backup: BackupSeam? = HostBackupSeam(ctx)
     override val nativeBridge: NativeBridgeSeam? = HostNativeBridgeSeam(ctx)
     override val themeBackup: ThemeBackupSeam = HostThemeBackupSeam
+    override val admin: AdminSeam? = HostAdminSeam(ctx)
 }

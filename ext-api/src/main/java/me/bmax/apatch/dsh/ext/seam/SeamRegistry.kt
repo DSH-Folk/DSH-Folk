@@ -80,6 +80,16 @@ object SeamRegistry {
         requireProvider().themeBackup ?: UnavailableThemeBackup
     }
 
+    /**
+     * 管理能力（列举/启停/更新/卸载扩展、脚本、插件 + 设置读写）。
+     *
+     * 返回**可空**而不是抛异常或给一个 Unavailable 占位：
+     * 调用方（极简壳）本来就要处理「宿主版本不够」这种情况，
+     * 给 null 它能直接显示「需要宿主 3.5.0」；抛异常会让整页崩掉；
+     * 给占位实现则会让它以为能用，点下去才失败。
+     */
+    fun admin(): AdminSeam? = providerOrNull()?.admin
+
     fun backup(): BackupSeam = resolve(BackupSeam::class.java) {
         requireProvider().backup ?: UnavailableBackup
     }
