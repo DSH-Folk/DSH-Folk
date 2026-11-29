@@ -1602,8 +1602,11 @@ ok(/File\(dir\(ctx\), "\$id\.user\.js"\)\.delete\(\)/.test(us) && /setEnabled\(c
 // ── 注入管道：内置（WebScripts.kt 的注册表）与导入的脚本走同一条路 ──
 const webScripts = read("app/src/main/java/me/bmax/apatch/dsh/WebScripts.kt");
 
+// 集合名可以是 scripts 或 inlinable —— v3.5.0 R1 加了「超过 2MB 的脚本不内联」的过滤，
+// 注入用的是过滤后的集合。核心判据是 **forEach + 单条注入**（一段一个脚本），
+// 不是那个变量叫什么名字。
 ok(/private fun installScripts\(view: WebView, url: String\): Boolean/.test(webui) &&
-  /scripts\.forEach \{ WebViewCompat\.addDocumentStartJavaScript\(view, it, rules\) \}/.test(webui),
+  /(?:scripts|inlinable)\.forEach \{ WebViewCompat\.addDocumentStartJavaScript\(view, it, rules\) \}/.test(webui),
   "**一段一个脚本**地注册 document-start（一段语法错只毁它自己）");
 ok(/private fun injectScriptsNow\(view: WebView\?, url: String\?\)/.test(webui) &&
   /WebScripts\.injections\(this, url, currentInsets\(\)\)\.forEach/.test(webui),

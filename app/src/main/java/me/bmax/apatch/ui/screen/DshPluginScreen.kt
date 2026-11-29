@@ -554,7 +554,7 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                             enabled = !checking,
                             onClick = {
                                 checking = true
-                                checkError = null
+                                onClearCheckError()
                                 scope.launch {
                                     //
                                     // 用 checkUpdates 而不是 fetchIndex：一次请求同时拿到
@@ -843,6 +843,11 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                         filter = extensionFilter,
                         externalRefresh = extensionRefresh,
                         onRequestRestart = { name -> restartPrompt = name },
+                        updates = updates,
+                        checking = checking,
+                        checkError = checkError,
+                        onClearCheckError = { checkError = null },
+                        onDropUpdate = { id -> updates = updates - id },
                     )
                     else -> DshPluginList(
                         // 外层 Column 已经吃掉 scaffold 的 inset，这里不能再吃一遍
@@ -1212,6 +1217,21 @@ private fun ExtensionsPane(
      * 外层决定要不要弹、什么时候关。
      */
     onRequestRestart: (String) -> Unit = {},
+    /**
+     * 「id → 可更新到的新版本号」。空 = 没查过或全是最新。
+     *
+     * 由外层持有：顶栏的「检查更新」按钮写它，这里的横幅与卡片读它。
+     * **不能在本函数内 remember** —— 那样按钮写的和这里读的不是同一份。
+     */
+    updates: Map<String, String> = emptyMap(),
+    /** 正在检查更新（顶栏按钮禁用 + 转圈）。由外层持有，理由同 [updates]。 */
+    checking: Boolean = false,
+    /** 检查失败的原因；null = 没有错误。由外层持有，理由同 [updates]。 */
+    checkError: String? = null,
+    /** 清掉错误（横幅上的关闭按钮）。 */
+    onClearCheckError: () -> Unit = {},
+    /** 从 updates 里摘掉一条（更新成功后调用）。 */
+    onDropUpdate: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1279,13 +1299,13 @@ private fun ExtensionsPane(
     // 而 MarketUpdate 里带完整 MarketEntry（描述、sha256、大小…），
     // 存进状态会让整份目录常驻内存，且列表重读后还要跟它同步。
     //
-    var updates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var checking by remember { mutableStateOf(false) }
-    // 检查失败的原因。null = 没有错误。
+    // updates / checking / checkError 由外层（DshPluginScreen）持有并传入 —— 见函数签名。
     //
-    // 不用 snackbar 而是塞在列表顶部：这条信息要能**持续可见**（用户可能正在滚动找
-    // 那个要更新的扩展），而 snackbar 几秒就没了，滚走再回来就不知道刚才为什么失败。
-    var checkError by remember { mutableStateOf<String?>(null) }
+    // **为什么必须是同一个实例**：顶栏的「检查更新」按钮在外层 actions 里，
+    // 而横幅与卡片的更新按钮在这里渲染。两边各 remember 一份的话，
+    // 按钮把结果写进外层那份，这里读的永远是空 —— 表现为
+    // 「点了没反应、更新按钮永不出现、失败也不报」，且**不崩、不报错**。
+    // 这是 v3.5.0 第一版真实踩到的 bug（终审才发现）。
     // 正在更新哪一条（同一时刻只允许一条：安装是重 IO，并发几条只会互相拖慢，
     // 且用户看不出进度是哪条的）。
     var updatingId by remember { mutableStateOf<String?>(null) }
@@ -1340,7 +1360,7 @@ private fun ExtensionsPane(
                     // 这里不直接调检查逻辑（那要重复一整段协程），而是让用户
                     // 再点一次顶栏按钮 —— 错误横幅只负责"告诉"，动作仍由顶栏那个入口承担，
                     // 保持"一个动作一个入口"。
-                    checkError = null
+                    onClearCheckError()
                 },
             )
         }
@@ -1435,7 +1455,7 @@ private fun ExtensionsPane(
                                             // 不用重新 checkUpdates：那要多发一次网络请求，
                                             // 而"刚装的这个已经是最新"是确定的 ——
                                             // 摘掉它就够了，其余条目的结论不受影响。
-                                            updates = updates - record.id
+                                            onDropUpdate(record.id)
                                             refreshTick++
                                             // 扩展是 dex，宿主启动时才加载 → 必须重启才生效。
                                             onRequestRestart(entry.name)

@@ -93,7 +93,7 @@ object DshHostPrompt {
      * 两段都由 host-facts 里的布尔事实控制：命令不在容器里 / 总开关关着时不渲染，
      * 免得 agent 去执行一个不存在的命令然后以为设备坏了。
      */
-    private const val PLUGIN_REV = 22
+    private const val PLUGIN_REV = 23
 
     /**
      * 第二个插件：容器里的工作流工具（workflow_create / run / status / cancel）。

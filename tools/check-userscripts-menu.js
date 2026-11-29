@@ -205,6 +205,41 @@ ok(nfl && !/code\.length\s*>/.test(nfl[0]), "没有用 code.length 比较（中�
 ok(/fun splitTooLarge\s*\(/.test(scripts), "splitTooLarge 存在");
 ok(/fun tooLargeMessage\s*\(\s*bytes\s*:\s*Long\s*\)/.test(scripts), "tooLargeMessage 存在");
 
+// ── 调用点 ──
+//
+// 上面那几条只证明"符号存在"。而这三个函数曾经**全部零调用** ——
+// 检测逻辑写好了，注入管道根本没接，6MB 脚本照样静默失败。
+// 契约铁律 1：查真实调用点，不查符号存在。这已经是第 4 次复发。
+const MAIN = read("app/src/main/java/me/bmax/apatch/ui/DshWebUiActivity.kt");
+const mainCode = MAIN.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+ok(/WebScripts\.needsFileLoad\(/.test(mainCode),
+  "installScripts 真的调了 needsFileLoad（不是只有定义）");
+ok(/WebScripts\.MAX_INLINE_BYTES/.test(mainCode),
+  "UI 侧真的读了 MAX_INLINE_BYTES（用于提示文案）");
+
+// 过滤后的集合必须真的被用于注入 —— 只算不注入等于没接。
+ok(/inlinable\.forEach\s*\{\s*WebViewCompat\.addDocumentStartJavaScript/.test(mainCode),
+  "注入用的是过滤后的 inlinable，而不是原始的 scripts");
+
+// 跳过的数量必须被上报（静默跳过是本项最初要解决的问题）。
+// 查**数量**而不是存在：注入管道有两处（新建 WebView 与 setBridgesFor），
+// 只删一处时另一处仍然匹配，"存在"判据会漏抓。
+ok((mainCode.match(/reportTooLargeScripts\(/g) || []).length >= 2,
+  "跳过数有上报（定义 + 调用；静默跳过 = 用户以为脚本写错了）");
+
+// ── 菜单桥 ──
+//
+// GM_registerMenuCommand 的页面侧实现存在，但宿主如果没挂 DshFolkMenu 桥，
+// 脚本能"注册"、宿主看不见 —— 功能等于不存在。这一条必须查**挂桥调用点**。
+// 同样查数量：挂桥有两处（新建 + setBridgesFor 的 origin 隔离重建），
+// 少挂一处会让「进外站再回来」之后菜单桥消失。
+const menuBridgeCalls = (mainCode.match(/addJavascriptInterface\(\s*MenuBridge\(\s*\),\s*MENU_BRIDGE\s*\)/g) || []).length;
+ok(menuBridgeCalls >= 2,
+  "宿主在两处都挂了 DshFolkMenu 桥（实到 " + menuBridgeCalls + " 处；没有它菜单命令功能完全不存在）");
+ok(/WebScriptsMenu\.parse\(/.test(mainCode),
+  "桥里真的调了 WebScriptsMenu.parse（不是只挂了空桥）");
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 汇总（exit 必须在断言之后）
 // ─────────────────────────────────────────────────────────────────────────────

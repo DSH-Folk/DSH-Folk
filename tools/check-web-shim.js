@@ -575,7 +575,7 @@ console.log("\n── 沉浸内边距脚本：在假 DOM 里真跑 ──");
   ok(/scriptsInstalled = installScripts\(/.test(webui) &&
     webui.indexOf("scriptsInstalled = installScripts(") < webui.indexOf("loadUrl(tabStore?.active?.initialUrl ?: url)"),
     "建 WebView 时真的调用了它、且在 loadUrl **之前**（只定义不调用=补丁永远装不上）");
-  ok(/scripts\.forEach \{ WebViewCompat\.addDocumentStartJavaScript\(view, it, rules\) \}/.test(webui),
+  ok(/(?:scripts|inlinable)\.forEach \{ WebViewCompat\.addDocumentStartJavaScript\(view, it, rules\) \}/.test(webui),
     "一段一次 document-start 注册（分别编译，一段语法错只毁它自己）");
   ok(/owner\?\.scriptsInstalled != true && isLoopback\(u\)/.test(webui) &&
     /injectScriptsNow\(view, u\)/.test(webui) &&

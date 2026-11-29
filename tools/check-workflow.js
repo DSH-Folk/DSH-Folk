@@ -391,7 +391,7 @@ console.log("\u2500 #9 容器侧插件：降级 + 说明文档 + 版本号独立
   // facts.extensionPrompts 而**确实**改了，PLUGIN_REV 必须跟着抬（21 → 22），
   // 否则老设备不会重新落盘、扩展提示词永远不生效。断言改成「与 .mjs 内容哈希配套」，
   // 具体哈希由 check-fs-scope.js 钉住，这里只要求版本号已被抬高。
-  ok(/private const val PLUGIN_REV = 22/.test(SRC.hostPrompt),
+  ok(/private const val PLUGIN_REV = 23/.test(SRC.hostPrompt),
     "宿主提示词插件的 PLUGIN_REV 已随 .mjs 改动抬高（21 → 22）");
   ok(/PluginSpec\(\s*WORKFLOW_ASSET_NAME/.test(SRC.hostPrompt), "工作流插件在落盘/patch 清单里");
   ok(/val WORKFLOW_DSL_DOC = """/.test(SRC.runtime) && /WORKFLOW_DSL_DOC_NAME/.test(SRC.runtime),

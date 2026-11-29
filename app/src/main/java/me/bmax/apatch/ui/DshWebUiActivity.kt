@@ -143,6 +143,7 @@ import me.bmax.apatch.util.ui.showToast
 import me.bmax.apatch.res.R as CoreR
 import me.bmax.apatch.dsh.userscripts.Userscripts
 import me.bmax.apatch.dsh.userscripts.WebScripts
+import me.bmax.apatch.dsh.userscripts.WebScriptsMenu
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.compose.foundation.layout.heightIn
@@ -918,6 +919,7 @@ class DshWebUiActivity : AppCompatActivity() {
                                 addJavascriptInterface(UserscriptBridge(), FETCH_BRIDGE)
                                 addJavascriptInterface(UserscriptBridge(), CLIP_BRIDGE)
                                 addJavascriptInterface(UserscriptBridge(), TABS_BRIDGE)
+                                addJavascriptInterface(MenuBridge(), MENU_BRIDGE)
                                 // 扩展拦截点：WebView 建好、宿主设置全部就位之后，给扩展一次调整机会。
                                 //
                                 // 为什么放在桥都挂完之后：扩展若想把某个桥换成自己的实现，需要先看到
@@ -2171,6 +2173,39 @@ class DshWebUiActivity : AppCompatActivity() {
      * 所以拿到调用的只可能是我们自己的页面。JS 线程调用，转回 UI 线程；长度截断，
      * 免得一个脚本刷屏。调用方可以什么都不传（脚本常写 GM_notification("done")）。
      */
+    /**
+     * `GM_registerMenuCommand` 的上报入口。
+     *
+     * 只做两件事：解析、存进可观察状态。**不执行任何命令** ——
+     * 菜单命令的语义是「用户点了才跑」，宿主这边只负责把它**显示**出来，
+     * 点下去由 [WebScriptsMenu.code] 生成的派发逻辑在页面里完成。
+     *
+     * ## 为什么不需要 origin 判断
+     *
+     * 与 [UserscriptBridge] 不同，这里拿到的只是「某脚本声明了哪些菜单项」这一纯展示信息，
+     * 不含任何特权动作。即使外站页面伪造它，后果也只是脚本详情页多出几条点不动的菜单
+     * —— 而派发逻辑本身受注入通道的 origin 规则约束。
+     * 为一个纯展示数据加鉴权会让代码看起来更安全，但实际只是增加维护面。
+     */
+    private inner class MenuBridge {
+        @JavascriptInterface
+        fun set(json: String?) {
+            // 解析失败就是空列表（WebScriptsMenu.parse 内部已吞异常），
+            // 不抛回页面 —— 桥里抛异常会变成 JS 侧的 undefined 行为，更难查。
+            val commands = WebScriptsMenu.parse(json)
+            runOnUiThread { menuCommands.value = commands }
+        }
+    }
+
+    /**
+     * 当前页面上用户脚本注册的菜单项。
+     *
+     * 由 [MenuBridge.set] 写入，脚本详情页读取。用 Compose 的可观察状态而不是
+     * 普通字段：上报发生在页面加载时，而详情页可能已经开着 —— 普通字段改了不会触发重组，
+     * 用户会看到一份永远空着的列表。
+     */
+    private val menuCommands = androidx.compose.runtime.mutableStateOf<List<WebScriptsMenu.MenuCommand>>(emptyList())
+
     private inner class UserscriptBridge {
         @JavascriptInterface
         fun notify(title: String?, text: String?) {
@@ -2503,6 +2538,31 @@ class DshWebUiActivity : AppCompatActivity() {
             WebScripts.injections(this, url, currentInsets())
         }
         if (scripts.isEmpty()) return true // 没什么要注入的：不用在 onPageStarted 里反复补
+
+        // ── 大脚本降级（v3.5.0 R1）──
+        //
+        // 超过 MAX_INLINE_BYTES 的脚本**不交给 addDocumentStartJavaScript**：
+        // 它走 Binder 传字符串，6MB 会撞上 1MB 的事务上限而抛
+        // TransactionTooLargeException —— 那是个**整段注入失败**的异常，
+        // 会让同一批里其他正常的脚本也一起不注入。
+        //
+        // 所以这里先挑出来、只注入小的，并把跳过数**明确上报**给 UI。
+        // 「明确告诉用户不行」远好于「静默不生效」：后者用户只会以为脚本写错了。
+        //
+        // 完整文件加载路径本轮未做 —— 它要解决「页面怎么拿到 6MB」：
+        // fetch(file://) 在 WebView 里被禁，原生桥传 6MB 字符串同样撞 Binder 上限。
+        // 需要一条真正流式的通道（或面向页面的本地 HTTP 服务），留下一轮。
+        val (inlinable, tooLarge) = scripts.partition { !WebScripts.needsFileLoad(it) }
+        if (tooLarge.isNotEmpty()) {
+            // 只记条数与阈值，不记脚本正文（正文可能含用户的私密数据）。
+            Log.w(
+                TAG,
+                "跳过 " + tooLarge.size + " 个超过 " +
+                    (WebScripts.MAX_INLINE_BYTES / (1024 * 1024)) + "MB 的脚本（无法内联注入）",
+            )
+            reportTooLargeScripts(tooLarge.size)
+        }
+        if (inlinable.isEmpty()) return true
         val supported = runCatching {
             WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         }.getOrDefault(false)
@@ -2517,14 +2577,28 @@ class DshWebUiActivity : AppCompatActivity() {
             loopbackOriginRules(url)
         }
         return runCatching {
-            scripts.forEach { WebViewCompat.addDocumentStartJavaScript(view, it, rules) }
-            Log.i(TAG, "scripts injected at document-start: " + scripts.size)
+            inlinable.forEach { WebViewCompat.addDocumentStartJavaScript(view, it, rules) }
+            Log.i(TAG, "scripts injected at document-start: " + inlinable.size)
             true
         }.getOrElse {
             Log.w(TAG, "addDocumentStartJavaScript failed for scripts", it)
             false
         }
     }
+
+    /**
+     * 把「有 N 个脚本因体积过大被跳过」上报给 UI。
+     *
+     * 用 Compose 的 mutableState 而不是 Snackbar/Toast：
+     * 注入发生在 onPageStarted，而那时页面可能还没画出来，Toast 会一闪而过；
+     * 脚本详情页需要**持续**读到这个数才能把它显示在对应的脚本上。
+     */
+    private fun reportTooLargeScripts(count: Int) {
+        skippedTooLarge.value = count
+    }
+
+    /** 本页因体积过大被跳过的脚本数（0 = 没有）。见 [reportTooLargeScripts]。 */
+    private val skippedTooLarge = androidx.compose.runtime.mutableStateOf(0)
 
     /** document-start 装不上时的回落：逐段 evaluate（时机退化成 onPageStarted）。 */
     private fun injectScriptsNow(view: WebView?, url: String?) {
@@ -2708,6 +2782,15 @@ class DshWebUiActivity : AppCompatActivity() {
         private const val USERSCRIPT_BRIDGE = "DshFolkNotify"
 
         /**
+         * `GM_registerMenuCommand` 的上报桥。
+         *
+         * 页面侧的 `WebScriptsMenu.code()` 会把脚本注册的菜单项汇总成 JSON，
+         * 调 `window.DshFolkMenu.set(json)` 送过来。没有这个桥的话，
+         * 脚本能"注册"但宿主看不见 —— 表现为菜单命令功能完全不存在。
+         */
+        private const val MENU_BRIDGE = "DshFolkMenu"
+
+        /**
          * `GM_xmlhttpRequest` 的桥名。
          *
          * **必须是独立的桥**，不能塞进 [USERSCRIPT_BRIDGE]：两者生命周期不同 ——
@@ -2803,6 +2886,7 @@ class DshWebUiActivity : AppCompatActivity() {
                 v.addJavascriptInterface(UserscriptBridge(), FETCH_BRIDGE)
                 v.addJavascriptInterface(UserscriptBridge(), CLIP_BRIDGE)
                 v.addJavascriptInterface(UserscriptBridge(), TABS_BRIDGE)
+                v.addJavascriptInterface(MenuBridge(), MENU_BRIDGE)
             } else {
                 v.removeJavascriptInterface(BLOB_BRIDGE)
                 v.removeJavascriptInterface(USERSCRIPT_BRIDGE)

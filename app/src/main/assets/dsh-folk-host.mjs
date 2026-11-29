@@ -1023,20 +1023,23 @@ function render(f) {
     lines.push('## Workflow automation (dsh-workflow)');
     lines.push('');
     lines.push(
-      '`dsh-workflow` builds and runs repeatable automations from a YAML DSL. Use it when the ' +
-        'user wants something to happen again later or on a schedule — not for a one-off ' +
+      '`dsh-workflow` builds and runs repeatable automations from a JSON definition. Use it when ' +
+        'the user wants something to happen again later or on a schedule — not for a one-off ' +
         'command (that is just bash).'
     );
     lines.push('');
     lines.push('```');
-    lines.push('dsh-workflow list                 # existing workflows');
-    lines.push('dsh-workflow show <name>          # definition + last run');
-    lines.push('dsh-workflow run <name>           # run it now');
+    lines.push('dsh-workflow create --json <definition>   # author one (needs user approval)');
+    lines.push('dsh-workflow run --workflow <id>          # run it now (needs user approval)');
+    lines.push('dsh-workflow status --run <runId>         # progress; add --from <line> to resume');
+    lines.push('dsh-workflow cancel --run <runId>         # stop a run');
     lines.push('```');
     lines.push('');
     lines.push(
-      'Read the DSL guide installed alongside the command before authoring a definition. ' +
-        'A malformed definition is rejected at `run` time, not when you write it.'
+      'Every definition is validated before it runs, and both `create` and `run` are separate ' +
+        'decisions the user has to approve — so a malformed definition is rejected when you ' +
+        'submit it, not silently later. Pass `--reason` to explain why; without it the call ' +
+        'exits non-zero and tells you to add one.'
     );
   }
 
