@@ -2222,6 +2222,49 @@ function extractPlaceholders(src) {
   eq(h2.ctx.__off, "function", "返回注销函数（TM 4.5+ 的约定）");
 }
 
+// ── #2 用户脚本自身更新通道 ──
+//
+// 这条差点漏掉：Worker 报告里说做了，但代码里 `@updateURL` 零命中 ——
+// 门禁没覆盖它，所以「报告说做了」和「代码里有」之间没有任何东西兜着。
+// 现在钉住三件事：字段存在、解析真的读、优先级正确。
+{
+  const U = read("ext-userscripts/src/main/java/me/bmax/apatch/dsh/userscripts/Userscripts.kt");
+  ok(/val updateUrl: String/.test(U) && /val downloadUrl: String/.test(U),
+    "Meta 有 updateUrl / downloadUrl 字段");
+  // 解析必须真的从 out 读，而不是留两个永远为空的字段。
+  ok(/val updateUrl = first\("updateurl"\)/.test(U),
+    "parse 从 @updateURL 读（key 已小写归一）");
+  ok(/val downloadUrl = first\("downloadurl"\)/.test(U),
+    "parse 从 @downloadURL 读");
+  // 优先级：@updateURL > @downloadURL > 记录的来源。
+  // 顺序反了的话，从镜像站装的脚本会一直从镜像更新，而作者在源站发了新版 ——
+  // 用户看到「已是最新」，实际只是镜像没同步。
+  ok(/fun updateChannelOf\(/.test(U), "有 updateChannelOf 统一判据");
+  const fnAt = U.indexOf("fun updateChannelOf(");
+  // 必须剥注释再比位置：KDoc 里解释了「@updateURL / @downloadURL / source」三者的关系，
+  // 直接查原文会命中注释里的 "source"（位置 32），得出「source 排最前」的错误结论。
+  // 精确切到函数**表达式结束**（下一行的空行 + 下一个声明），不能按固定长度切：
+  // 这个函数是 `fun x(...) = expr` 形式，切 900 字节会把后面整个 matchesAny 包进来，
+  // 而它的 KDoc 里有 "source" 这个词 —— 于是位置判定得岀「source 排最前」的错误结论。
+  const fnEndMarker = U.indexOf("internal fun matchesAny", fnAt);
+  const fnRaw = fnAt >= 0 ? U.slice(fnAt, fnEndMarker > fnAt ? fnEndMarker : fnAt + 400) : "";
+  const fnStripped = fnRaw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  // 只看**函数签名之后**的部分（`=` 之后）。
+  // 形参里就有 `source: String?`，从函数头开始数会让 "source" 排到最前 —— 那是签名不是逻辑。
+  const eqAt = fnStripped.indexOf("=");
+  const fnBody = eqAt >= 0 ? fnStripped.slice(eqAt + 1) : fnStripped;
+  const iUp = fnBody.indexOf("meta.updateUrl");
+  const iDl = fnBody.indexOf("meta.downloadUrl");
+  const iSrc = fnBody.indexOf("source");
+  ok(iUp >= 0 && iDl > iUp && iSrc > iDl,
+    "优先级正确：@updateURL > @downloadURL > source（实际位置 " + iUp + "/" + iDl + "/" + iSrc + "）");
+  // update() 必须走 updateChannelOf，不能只认 source。
+  // 只认 source 的话，从文件导入的脚本永远「无法更新」，哪怕它自带 @updateURL。
+  const updAt = U.indexOf("fun update(ctx: Context, id: String)");
+  const updBody = updAt >= 0 ? U.slice(updAt, updAt + 900) : "";
+  ok(/updateChannelOf\(/.test(updBody), "update() 走 updateChannelOf（不是只认 source）");
+}
+
 // 同步断言在文件顶部已经全部执行完（它们都是立即调用的），所以顺序不受影响：
 // 同步结果先输出，异步结果集中在末尾输出。
 (async () => {

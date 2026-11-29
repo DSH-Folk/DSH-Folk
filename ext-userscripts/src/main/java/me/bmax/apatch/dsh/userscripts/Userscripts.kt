@@ -84,6 +84,24 @@ object Userscripts {
          */
         val requires: List<String> = emptyList(),
         /**
+         * `@updateURL`：脚本自己声明的「去哪查新版本」。
+         *
+         * 与 [downloadUrl] 的区别（Tampermonkey 语义）：
+         *  - `@updateURL` 指向一份 **.user.js 元数据**（只要头部，用于比对版本）
+         *  - `@downloadURL` 指向**完整正文**（真正要装的东西）
+         *
+         * 很多脚本只写后者。所以 [updateChannelOf] 的判据是「前者优先、缺则回退后者」。
+         *
+         * ## 为什么这两个字段让「任意来源的脚本」都能更新
+         *
+         * 在此之前只有「装它时记下的来源 URL」（[Script.source]）能用于更新 ——
+         * 从文件导入的脚本没有来源，于是永远「无法更新」，哪怕脚本自己写了 `@updateURL`。
+         * 这两个字段让脚本自带更新能力，与它怎么装进来的无关。
+         */
+        val updateUrl: String = "",
+        /** `@downloadURL`：脚本自己声明的正文地址。见 [updateUrl]。 */
+        val downloadUrl: String = "",
+        /**
          * `@resource`：脚本用的静态资源（图片、CSS、JSON 之类），通过
          * `GM_getResourceText` / `GM_getResourceURL` 取。
          *
@@ -298,8 +316,13 @@ object Userscripts {
      * 阻塞（HTTP + 落盘）：调用方必须在 IO 线程上调，与市场页同一条规矩。
      */
     fun update(ctx: Context, id: String): UpdateOutcome {
-        val url = sourceOf(ctx, id) ?: return UpdateOutcome.NO_SOURCE
+        // 先拿脚本正文解析 meta —— 更新通道可能来自脚本自带的 @updateURL / @downloadURL，
+        // 而不只是「装它时记下的来源」。这一步不能省：从文件导入的脚本没有 source，
+        // 但完全可能有 @updateURL，省了它那类脚本就永远无法更新。
         val old = code(ctx, id) ?: return UpdateOutcome.FETCH_FAILED
+        val meta = runCatching { parse(old) }.getOrNull()
+        val url = updateChannelOf(meta ?: Meta(), sourceOf(ctx, id))
+            ?: return UpdateOutcome.NO_SOURCE
         val text = runCatching { ScriptMarket.fetch(ctx, url) }.getOrNull()
             ?: return UpdateOutcome.FETCH_FAILED
         if (text == old) return UpdateOutcome.UP_TO_DATE
@@ -630,6 +653,10 @@ object Userscripts {
         // 顺序必须保持：@require 按声明顺序依次执行，jQuery 插件依赖 jQuery 在前，
         // 打乱就是 ReferenceError。
         val requires = out["require"].orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        // 油猴的 @updateURL / @downloadURL 大小写不敏感（社区里 @updateUrl 也常见），
+        // 而 out 的 key 已经是小写归一过的（见 parse 的开头），所以这里取小写名。
+        val updateUrl = first("updateurl").trim()
+        val downloadUrl = first("downloadurl").trim()
         val resources = out["resource"].orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
 
         return Meta(
@@ -643,8 +670,30 @@ object Userscripts {
             grantNone = grantNone,
             requires = requires,
             resources = resources,
+            updateUrl = updateUrl,
+            downloadUrl = downloadUrl,
         )
     }
+
+    /**
+     * 决定一个脚本**该去哪儿**更新：脚本自带的元数据优先，记录的来源兜底。
+     *
+     * ## 顺序为什么是这个
+     *
+     * 1. `@updateURL` —— 脚本作者明确指定的更新通道，最权威
+     * 2. `@downloadURL` —— 作者只写这个时用它（社区里很常见）
+     * 3. 装它时记下的 source —— 手动/本地导入的脚本没有前两者时，回退到「从哪来的就从哪更新」
+     *
+     * 前两者与 source 的**语义差别**：source 是「我从哪弄到的」，`@updateURL` 是
+     * 「作者说该去哪更新」。后者能跨过镜像/中转（比如作者从 A 站发布，用户从 B 站装的，
+     * 更新应该回 A 站拿原版）。所以前者优先。
+     *
+     * @return 更新通道 URL；null = 三条都没有，无从更新。
+     */
+    fun updateChannelOf(meta: Meta, source: String?): String? =
+        meta.updateUrl.takeIf { it.isNotBlank() }
+            ?: meta.downloadUrl.takeIf { it.isNotBlank() }
+            ?: source?.takeIf { it.isNotBlank() }
 
     /** 空 = 全放行（没写 @match/@include 的脚本按油猴的惯例到处跑；我们这儿"到处"就一个站）。 */
     internal fun matchesAny(url: String, patterns: List<String>): Boolean {
