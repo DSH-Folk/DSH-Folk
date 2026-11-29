@@ -209,8 +209,22 @@ object DshFileAccess {
     /**
      * 自家文档提供器的 authority：manifest 里 `DshDocumentsProvider` 的
      * `${applicationId}.documents`（与 util 里 DshDocsAccess 用的是同一个算法）。
+     *
+     * ## 为什么取 ctx.packageName 而不是 KernelEnv.applicationId
+     *
+     * manifest 的占位符在打包时被替换成**本 APK 实际的** applicationId，
+     * 而 `ctx.packageName` 是系统认定的本进程包名 —— 两者永远一致。
+     *
+     * `KernelEnv.applicationId` 来自 `BuildConfig.APPLICATION_ID`。当前同一 APK 内
+     * 两者相等（不会崩），但它多绕了一层注入：`APatchApp` 初始化时写进 KernelEnv，
+     * 这里再读出来。一旦那条注入链在某个进程里没跑到（比如 :root 进程），
+     * 拿到的是空串，authority 就变成 `.documents` —— 一个永远匹配不上的名字，
+     * 而错误表现是「授权成功但文件管理器里还是空的」，极难查。
+     *
+     * 与 FileProvider 那四处（DshHomeShared / GeneralSettings / FunctionSettings /
+     * DshDocsAccess）统一成同一个来源，避免两套算法漂移。
      */
-    private fun ownDocsAuthority(): String = "${KernelEnv.applicationId}.documents"
+    private fun ownDocsAuthority(ctx: Context): String = "${ctx.packageName}.documents"
 
     /**
      * 系统文件选择器那条路的判定结果。三种情形必须分开（用户 2026-10 定：唯一标准是
@@ -282,7 +296,7 @@ object DshFileAccess {
         val authority = uri.authority ?: return PickerHostDir.NoPath
         val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
             ?.takeIf { it.isNotBlank() } ?: return PickerHostDir.NoPath
-        if (ownDocsAuthority().equals(authority, ignoreCase = true)) {
+        if (ownDocsAuthority(ctx).equals(authority, ignoreCase = true)) {
             return ownHostDir(ctx, docId) ?: PickerHostDir.NoPath
         }
         shapeHostDir(docId)?.let { return it }
@@ -652,7 +666,7 @@ object DshFileAccess {
         val allRoots = if (authority == null) emptyList() else rootRows(ctx, authority)
 
         // ── 我们自己走到哪一步（与 resolvePickerHostDir 的分支顺序逐条对应）──
-        val isOwn = authority != null && ownDocsAuthority().equals(authority, ignoreCase = true)
+        val isOwn = authority != null && ownDocsAuthority(ctx).equals(authority, ignoreCase = true)
         val shape = if (!isOwn && clean.isNotEmpty()) shapeCandidatePath(clean) else null
         val volume = if (shape == null && !isOwn && clean.isNotEmpty()) candidateHostDir(clean) else null
         val branch = when {

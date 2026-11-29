@@ -89,6 +89,22 @@ object Userscripts {
          *
          * 与 [requires] 的区别：require 是**代码**（会执行），resource 是**数据**
          * （只存不跑）。所以两者的缓存与注入路径都不同。
+         *
+         * ## 当前状态：**只解析，不提供**
+         *
+         * 这里只把 `@resource` 的声明读进来，**没有**下载，也**没有**实现
+         * `GM_getResourceText` / `GM_getResourceURL` —— 两个函数在全仓零实现，
+         * 也不在 [GM_CAPABILITIES] 里。
+         *
+         * 所以声明了 `@resource` 的脚本**拿不到资源**。这是已知缺口，不是疏忽：
+         * 实现 `getResourceURL` 需要给页面一个可访问的 URL，而我们没有面向页面的本地
+         * HTTP 服务（转 `data:` URL 对二进制会膨胀 33%，转 `blob:` 又要页面先拿到内容）。
+         * 那条路要么等内建 CDP 转发器（见 docs/h3-cdp-bridge-feasibility.md），
+         * 要么明确不做。
+         *
+         * 写清这一段是因为：原先的 KDoc 写着「通过 GM_getResourceText / GM_getResourceURL 取」，
+         * 而那两个函数并不存在 —— 声明了 `@resource` 的脚本作者会照文档写，然后静默失败，
+         * 且完全找不到原因。
          */
         val resources: List<String> = emptyList(),
     )
