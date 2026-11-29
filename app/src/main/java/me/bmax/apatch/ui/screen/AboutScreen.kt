@@ -394,6 +394,11 @@ fun AboutScreen(navigator: DestinationsNavigator) {
                         CoreR.string.dsh_ack_dshm,
                         CoreR.string.dsh_ack_folkpatch,
                         CoreR.string.dsh_ack_termux,
+                        // 3.5.0：官方扩展的参考项目。列在宿主里而不是各扩展自己里，
+                        // 因为用户看到的致谢在「关于」页 —— 扩展是独立分发的，
+                        // 它的致谢只有装了那个扩展的人才看得到。
+                        CoreR.string.dsh_ack_sillydroid,
+                        CoreR.string.dsh_ack_pet,
                     )
                     for (id in credits) {
                         Text(

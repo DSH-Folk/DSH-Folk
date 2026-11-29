@@ -93,6 +93,10 @@
     <string name="dsh_restart_confirm_go">Restart DSH</string>
     <string name="dsh_stop">Stop</string>
     <string name="dsh_restart">Restart</string>
+    <!-- 3.5.0: "Stop" moved from a standalone button to a long-press on Restart -->
+    <string name="dsh_stop_confirm_title">Stop DSH?</string>
+    <string name="dsh_stop_confirm_body">Everything running inside the container will be terminated and unsaved work will be lost. You will need to start DSH again to keep using it.</string>
+    <string name="dsh_restart_hold_to_stop">Long-press to stop DSH</string>
     <string name="dsh_install_and_start">Download and start</string>
     <string name="dsh_working">Working…</string>
     <string name="dsh_no_browser">No browser available</string>
@@ -237,6 +241,9 @@
     <string name="dsh_ack_dshm">DSHM — online runtime delivery and mirror racing (GPL-3.0)</string>
     <string name="dsh_ack_folkpatch">FolkPatch — the Compose UI and theme system this app is built on (GPL-3.0, LyraVoid / matsuzaka-yuki)</string>
     <string name="dsh_ack_termux">Termux terminal-view / terminal-emulator — the PTY and terminal emulation (Apache-2.0)</string>
+    <!-- 3.5.0: reference projects for the official extensions -->
+    <string name="dsh_ack_sillydroid">SillyDroid — colour scheme and layout reference for the minimal launch shell (jialmaster)</string>
+    <string name="dsh_ack_pet">dsh-pet-luotianyi — the eight animation keyframes the desktop pet is aligned to (MIT, bai111111)</string>
 
     <!-- 功能设置：运行方式 + 权限 -->
     <string name="dsh_run_mode_summary">Which container engine runs the Linux rootfs</string>
@@ -2364,7 +2371,8 @@ Downloads and replaces container system files while preserving sessions, plugins
     <string name="dsh_browser_reload">Reload</string>
     <string name="dsh_browser_exit_mode">Exit browser mode</string>
     <string name="dsh_browser_downloads">Downloads</string>
-    <string name="dsh_browser_downloads_empty">No completed downloads yet</string>
+    <string name="dsh_browser_downloads_empty">No downloads yet. Files you download on a page show up here.</string>
+    <string name="dsh_browser_download_running">Downloading</string>
     <string name="dsh_browser_downloads_close">Close</string>
     <string name="dsh_browser_downloads_open_failed">Cannot open this file (no app on this device can handle it)</string>
     <string name="dsh_mode_chroot_denied_open">Set up a privilege channel</string>
@@ -2381,6 +2389,12 @@ Downloads and replaces container system files while preserving sessions, plugins
     <string name="dsh_ext_restart_title">Restart needed</string>
     <string name="dsh_ext_restart_body">The change to \"%1$s\" takes effect after a restart. Restart now?</string>
     <string name="dsh_ext_restart_now">Restart now</string>
+    <!-- 3.5.0 #1: update check moved from the store page to the extensions page top bar -->
+    <string name="dsh_ext_check_updates">Check for updates</string>
+    <string name="dsh_ext_all_up_to_date">All extensions are up to date</string>
+    <string name="dsh_ext_update_to">Update to v%1$s</string>
+    <string name="dsh_ext_updating">Updating…</string>
+    <string name="dsh_ext_update_no_entry">This extension is not in the market index — it may have been removed. Try checking for updates again.</string>
     <string name="dsh_ext_restart_later">Later</string>
     <string name="dsh_ext_pending_restart">Restart to apply</string>
     <string name="dsh_ext_restart_confirm_body">Restarting interrupts whatever is running; unsaved work may be lost. Continue?</string>

@@ -119,8 +119,14 @@ object SettingsKeys {
     /** 运行时版本（空串 = 用内置默认）。String。 */
     const val RUNTIME_VERSION = "dsh.runtimeVersion"
 
-    /** 下载/更新用的镜像源 id。String。 */
-    const val MIRROR = "dsh.mirror"
+    /**
+     * 竞速通道里**启用哪些镜像线路**。Set<String>，元素是 `DshSource` 的源 id。
+     *
+     * 与宿主 `DshSource.enabledMirrors()` / `setEnabledMirrors()` 同一份状态：
+     * 勾了的线路才参与测速与竞速。**空集是合法状态** —— 表示「一条镜像都不用，只直连」，
+     * 不是「没设置过」。所以扩展不能把空集当成「用默认值」。
+     */
+    const val MIRRORS = "dsh.mirrors"
 
     /** 是否启用浏览器模式。Boolean。 */
     const val BROWSER_MODE = "dsh.browserMode"

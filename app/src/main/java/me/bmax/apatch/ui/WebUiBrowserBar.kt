@@ -10,12 +10,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -56,6 +59,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import me.bmax.apatch.dsh.DownloadRecord
+import me.bmax.apatch.dsh.DownloadRecordStore
 import me.bmax.apatch.res.R as CoreR
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
@@ -110,16 +115,23 @@ internal fun WebUiBrowserBar(
     onShowTabs: () -> Unit,
     tabCount: Int = 1,
     modifier: Modifier = Modifier,
+    /**
+     * 溢出菜单是否展开。**由宿主持有**（v3.5.0 #5）。
+     *
+     * 为什么不在这里 remember：菜单展开时要盖住**整屏**（透明遮罩吃掉外部点击），
+     * 而这条栏在 Column 里只有一行高 —— 遮罩放进来就只盖得住工具栏那一条，
+     * 点下面的网页关不掉菜单。所以遮罩与面板由宿主画在**整屏 Box** 里，
+     * 状态自然也得由宿主持有。
+     */
+    menuOpen: Boolean = false,
+    onMenuOpenChange: (Boolean) -> Unit = {},
+    /** 点「下载」：由宿主决定怎么显示下载记录。 */
+    onShowDownloads: () -> Unit = {},
 ) {
     // 输入中的地址。与 currentUrl 分开：用户正在改的时候，页面跳转不该把他
     // 正在敲的字覆盖掉；只有「没在编辑」时才跟随 currentUrl 同步。
     var editing by remember { mutableStateOf(currentUrl) }
     var focused by remember { mutableStateOf(false) }
-    // 溢出菜单是否展开。**不放在 Box 里 remember**：它要跨重组存活（用户点开、
-    // 再点某一项），Box 内部的作用域会随布局变化重建，状态就丢了。
-    var menuOpen by remember { mutableStateOf(false) }
-    // 下载列表弹窗是否打开。同上，提在函数顶层。
-    var showDownloads by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     LaunchedEffect(currentUrl, focused) {
         if (!focused) editing = currentUrl
@@ -261,52 +273,45 @@ internal fun WebUiBrowserBar(
                     }
                 }
 
-                // ⑤ 溢出菜单。
+                // ⑤ 溢出菜单的**触发按钮**。
                 //
-                // 锚在包住按钮的 Box 里：Popup 的位置由父布局决定，放进外层整宽的 Row
-                // 会让菜单弹到屏幕边缘（WorkflowEditorSurface 里踩过同一个坑，注释在那边）。
-                Box {
-                    IconButton(onClick = { menuOpen = true }) {
-                        Icon(
-                            Icons.Filled.MoreVert,
-                            stringResource(CoreR.string.dsh_browser_menu_more),
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    BrowserOverflowMenu(
-                        expanded = menuOpen,
-                        canGoBack = canGoBack,
-                        canGoForward = canGoForward,
-                        onDismiss = { menuOpen = false },
-                        onBack = onBack,
-                        onForward = onForward,
-                        onReload = onReload,
-                        onShowPageInfo = onShowPageInfo,
-                        onShowDownloads = { showDownloads = true },
-                        onExitBrowserMode = onExitBrowserMode,
+                // 菜单本体（遮罩 + 面板）由宿主画在整屏 Box 里 —— 见 menuOpen 的说明。
+                // 这里只留按钮，因为它必须待在这条栏的 Row 里（栏位顺序：
+                // 主页 / 地址栏 / 新建 / 标签 / 溢出）。
+                IconButton(onClick = { onMenuOpenChange(true) }) {
+                    Icon(
+                        Icons.Filled.MoreVert,
+                        stringResource(CoreR.string.dsh_browser_menu_more),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
         }
     }
-
-    // 下载列表：菜单里"下载"打开它。
-    //
-    // 放在 AnimatedVisibility **之外**：顶栏收起时用户仍可能在下载，
-    // 把弹窗塞进顶栏的可见性里会让它随顶栏一起消失。
-    if (showDownloads) {
-        BrowserDownloadsDialog(onDismiss = { showDownloads = false })
-    }
 }
 
 /**
- * 溢出菜单：顶部一行图标（后退/前进/刷新/信息/下载），下面纵向分组。
+ * 溢出菜单的**整屏覆盖层**：透明遮罩 + 右上角锚定面板（v3.5.0 #5）。
  *
- * ## 为什么自己写 Popup 而不用 DropdownMenu
+ * ## 为什么从 Popup 改成布局
  *
- * DropdownMenu 不暴露进出场转场（它内部固定用 Material 的菜单转场，参数里没有
- * enter/exit 可换）。#8 要求「从顶部展开 + 淡入 / 向顶部收起 + 淡出」，
- * 只有自己拿 Popup + AnimatedVisibility 才做得到。
+ * 上一版用 `Popup(focusable = true)` —— 那是一个**独立窗口**。它会从 Activity 抢焦点、
+ * 收起时再还回去，而 HyperOS / Android 16 在焦点切换那一刻会重算 decorView 的
+ * fitsSystemWindows：收起菜单后顶部多出一段空白（系统把内容往下推一个状态栏高度，
+ * 而 inset.js 那边照样避让 → 双倍留白）。
+ *
+ * 现在整块都画在宿主的整屏 Box 里：同一个窗口，零焦点变化，ROM 没有理由重算。
+ *
+ * ## 为什么遮罩和面板必须由**宿主**画
+ *
+ * 遮罩要吃掉「点菜单外面」的点击，而那条点击可能落在**网页**上。如果遮罩画在顶栏里，
+ * 它只有一行高，点下面的网页就关不掉菜单 —— 用户会觉得菜单卡住了。
+ * 所以这个组件必须挂在整屏 Box 里，状态（menuOpen）也必须由宿主持有。
+ *
+ * ## 为什么不用 DropdownMenu
+ *
+ * DropdownMenu 不暴露进出场转场（内部固定用 Material 的菜单转场，参数里没有
+ * enter/exit 可换）。#5 要求「从底部展开 + 轻微下滑 + 淡入」，自己画才做得到。
  *
  * ## 顶部图标行 + 纵向分组
  *
@@ -321,7 +326,7 @@ internal fun WebUiBrowserBar(
  * 这里用最朴素的 Row/TextButton，尺寸完全自控。
  */
 @Composable
-private fun BrowserOverflowMenu(
+internal fun BrowserOverflowMenu(
     expanded: Boolean,
     canGoBack: Boolean,
     canGoForward: Boolean,
@@ -333,23 +338,22 @@ private fun BrowserOverflowMenu(
     onShowDownloads: () -> Unit,
     onExitBrowserMode: () -> Unit,
 ) {
-    // 退出动画要能播完，Popup 的**挂载**就不能直接绑在 expanded 上。
+    // 退出动画要能播完，面板的**挂载**就不能直接绑在 expanded 上。
     //
     // ## 曾经的 bug（已修，别再犯）
     //
-    // 原来这里写的是 `if (!expanded) return` —— Popup 只在展开时存在于组合里，
+    // 最早这里写的是 `if (!expanded) return` —— 面板只在展开时存在于组合里，
     // 于是里面 AnimatedVisibility(visible = expanded) 拿到的**永远是 true**，
-    // 从没经历过 true → false。expanded 变 false 的那一刻，这句早退先把整个 Popup
+    // 从没经历过 true → false。expanded 变 false 的那一刻，这句早退先把整个面板
     // 摘掉，AnimatedVisibility 跟着一起被销毁：shrinkVertically + fadeOut **一次都没播过**。
-    // #8 需求的两半只做到了「展开」，「收回」是死的。
     //
-    // 更坏的是静态门禁抓不到：`shrinkVertically(... shrinkTowards = Alignment.Top)`
+    // 更坏的是静态门禁抓不到：`shrinkVertically(... shrinkTowards = ...)`
     // 那段文本确实存在，代码确实不执行。这是「断言看着对、实际测不到」的典型。
     //
     // ## 现在的做法：状态机管挂载，动画管视觉
     //
-    // MutableTransitionState 就是为这个场景设计的 —— 它同时持有 currentState 与
-    // targetState，于是「动画还在跑」这件事可以被读到：
+    // MutableTransitionState 同时持有 currentState 与 targetState，
+    // 于是「动画还在跑」这件事可以被读到：
     //
     //   · 关闭瞬间：target=false，current 仍是 true（动画在跑）→ 仍然挂载 → 播完
     //   · 播完：current 也变 false → 两个都 false → 才卸载
@@ -359,33 +363,67 @@ private fun BrowserOverflowMenu(
     val transition = remember { MutableTransitionState(false) }
     transition.targetState = expanded
     if (transition.currentState || transition.targetState) {
-        Popup(
-            // 贴着右上角那颗按钮往下展开。对齐用 Alignment.TopEnd + 一点偏移，
-            // 而不是算绝对坐标：Popup 的坐标是相对锚点父布局的，父布局是那个包住按钮的
-            // Box（不是整宽 Row），所以 TopEnd 正好落在按钮右下角。
-            alignment = Alignment.TopEnd,
-            offset = IntOffset(0, 8),
-            onDismissRequest = onDismiss,
-            properties = PopupProperties(focusable = true),
-        ) {
-            // 动效（#8）：从**顶部**展开 + 淡入，向**顶部**收起 + 淡出。
-            //
-            // 为什么 expandFrom = Top：菜单是从按钮**向下**长的，视觉上"贴着按钮打开"，
-            // 从中心展开会显得它是凭空冒出来的一块。
-            // 缓动用 FastOutSlowInEasing：Material 的标准缓动，起步快、收尾稳，
-            // 符合"菜单响应很快"的直觉，而不是 Linear 那种机械感。
-            //
-            // 用 visibleState 而不是 visible：前者把「动画是否播完」交回给这个
-            // MutableTransitionState，外层才能据此决定何时卸载 Popup。
+        // ── 为什么不再是 Popup（v3.5.0 #5）──────────────────────────────
+        //
+        // 原来这里是 `Popup(focusable = true)`：一个**独立窗口**。独立窗口会从 Activity
+        // 抢焦点、收起时再还回去，而 HyperOS / Android 16 在焦点切换的那一刻会重算
+        // decorView 的 fitsSystemWindows —— 于是收起菜单后顶部多出一段空白
+        // （系统把内容又往下推了一个状态栏高度，而 inset.js 那边照样避让 → 双倍）。
+        //
+        // 现在改成**同 Activity 内的布局**：一块透明点击遮罩 + 右上角锚定的面板，
+        // 全在同一个窗口里。零焦点变化 → ROM 没有理由重算 fitsSystemWindows。
+        //
+        // 代价是菜单不再能超出 Activity 边界（Popup 可以）。这里不需要：
+        // 顶栏在窗口顶部，菜单往下展开，永远在窗口内。
+        // 返回键：Popup(focusable = true) 自带「按返回关闭」，改成布局之后必须自己实现。
+        //
+        // 漏了这条的后果很具体：用户以为按返回只是关菜单，实际却退出了浏览器模式
+        // —— 整页没了，还可能丢掉未提交的输入。enabled 绑在 transition 上而不是
+        // expanded 上：退出动画还在播的那 150ms 里按返回，仍应算「关菜单」。
+        BackHandler(enabled = transition.currentState || transition.targetState) { onDismiss() }
+        Box(Modifier.fillMaxSize()) {
+            // 遮罩：吃掉所有点击（点外面 = 收起），并且挡住下层 WebView 的触摸。
+            // 不加它的话，菜单开着时用户点到的是网页 —— 比"点外面关不掉"更糟。
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Transparent)
+                    .pointerInput(Unit) {
+                        detectTapGestures { onDismiss() }
+                    },
+            )
+            // 面板：锚在右上角。用 Box 的 TopEnd 对齐而不是绝对坐标 ——
+            // 这条栏的高度会随状态栏/字号变，算死值就会错位。
             AnimatedVisibility(
                 visibleState = transition,
+                // statusBarsPadding：面板锚在整屏 Box 的 TopEnd，而整屏 Box 从物理屏幕
+                // 最上沿开始（edge-to-edge）。不避让的话面板会钻到状态栏底下。
+                // 顶栏自己有 statusBarsPadding，所以这里再加一次是**对同一个量各让一次**
+                // —— 面板是独立于顶栏的浮层，两者不共享那层 padding。
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 4.dp, end = 8.dp),
+                // 动效（v3.5.0 #5 改方向）：从**底部**往上长 + 轻微下滑入场。
+                //
+                // 为什么 expandFrom = Bottom 而不是 Top：面板锚在右上角、位于触发按钮
+                // **下方**，但它生长时应该"贴着按钮往下铺开"，视觉锚点是面板的**上边**。
+                // 用 Top 会让内容从中心撑开，看起来像凭空冒出来一块。
+                // 用 Bottom 则是从底边向上展开 —— 配合 slideInVertically 的 -it/5
+                // （从上方 1/5 处滑下来），整体读作"从按钮那里垂下来"。
                 enter = expandVertically(
                     animationSpec = tween(180, easing = FastOutSlowInEasing),
-                    expandFrom = Alignment.Top,
+                    expandFrom = Alignment.Bottom,
+                ) + slideInVertically(
+                    animationSpec = tween(180, easing = FastOutSlowInEasing),
+                    initialOffsetY = { -it / 5 },
                 ) + fadeIn(animationSpec = tween(120, easing = FastOutSlowInEasing)),
                 exit = shrinkVertically(
                     animationSpec = tween(150, easing = FastOutSlowInEasing),
-                    shrinkTowards = Alignment.Top,
+                    shrinkTowards = Alignment.Bottom,
+                ) + slideOutVertically(
+                    animationSpec = tween(150, easing = FastOutSlowInEasing),
+                    targetOffsetY = { -it / 5 },
                 ) + fadeOut(animationSpec = tween(100, easing = FastOutSlowInEasing)),
             ) {
             Surface(
@@ -498,9 +536,21 @@ private fun BrowserDownloadsDialog(onDismiss: () -> Unit) {
     // Configuration，不走 Application）。用户把应用设成中文、系统是英文时，
     // 这句会突然变成英文。stringResource 走当前组合的语言环境，永远对。
     val openFailedText = stringResource(CoreR.string.dsh_browser_downloads_open_failed)
-    // 每次打开都重查一次：下载是**别的进程**（DownloadManager）在推进，
-    // 缓存住列表会让刚下完的文件不出现。
-    val items = remember { loadBrowserDownloads(context) }
+    // ── 数据源（v3.5.0 #13）────────────────────────────────────────
+    //
+    // **以 DownloadRecordStore 为主**，DownloadManager 只用来补「文件是否还在」。
+    //
+    // 为什么不能只用 DownloadManager：它里面**没有 blob:/data: 下载**（那类内容
+    // 不进网络栈，是宿主自己写盘的），而 dsh 的会话日志导出走的正是 blob。
+    // 只用它会让这类下载在记录页里完全消失。
+    //
+    // 为什么也不能只用 store：应用升级前的老下载不在 store 里（那时还没这个 store），
+    // 但它们确实在 DownloadManager 里。所以两条来源都读，按 fileName 去重。
+    //
+    // records 是 SnapshotStateList：读到它就建立订阅，用户停在这一页时正好下完一个
+    // 文件，列表会自己更新 —— 不需要"每次打开重查"那种土办法。
+    val records = DownloadRecordStore.records
+    val items = remember(records.toList()) { mergeBrowserDownloads(context, records.toList()) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(CoreR.string.dsh_browser_downloads)) },
@@ -510,12 +560,16 @@ private fun BrowserDownloadsDialog(onDismiss: () -> Unit) {
             } else {
                 Column {
                     items.forEach { item ->
+                        val openable = !item.running && item.uri != null
                         TextButton(
                             onClick = {
+                                // 进行中的那条点了没有文件可开 —— 直接忽略而不是弹「打不开」。
+                                // 弹错会让用户以为下载坏了，实际它还在下。
+                                val target = item.uri ?: return@TextButton
                                 val ok = runCatching {
                                     context.startActivity(
                                         android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                                            setDataAndType(item.uri, item.mime)
+                                            setDataAndType(target, item.mime)
                                             addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                             addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                                         },
@@ -533,11 +587,22 @@ private fun BrowserDownloadsDialog(onDismiss: () -> Unit) {
                         ) {
                             Text(
                                 item.title,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.weight(1f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodyMedium,
+                                // 进行中的淡一点：视觉上就能看出"还不能点"。
+                                color = if (openable) MaterialTheme.colorScheme.onSurface
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (item.running) {
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    stringResource(CoreR.string.dsh_browser_download_running),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                         }
                     }
                 }
@@ -549,11 +614,17 @@ private fun BrowserDownloadsDialog(onDismiss: () -> Unit) {
     )
 }
 
-/** 下载列表里的一条：标题 + content URI + mime。 */
+/**
+ * 下载列表里的一条（v3.5.0 #13）。
+ *
+ * [uri] 可空：**进行中**的下载还没有文件可打开。原来它是非空的，于是「进行中」
+ * 这条要么不显示、要么显示一个点开必失败的空 URI —— 两种都不对。
+ */
 private data class BrowserDownloadItem(
     val title: String,
-    val uri: android.net.Uri,
+    val uri: android.net.Uri?,
     val mime: String,
+    val running: Boolean = false,
 )
 
 /**
@@ -562,13 +633,49 @@ private data class BrowserDownloadItem(
  * 只列成功的：失败/进行中的点开也没有意义（URI 指向的文件还不存在）。
  * 异常一律吞成空列表 —— 读下载记录失败不该让整个浏览器页崩掉。
  */
-private fun loadBrowserDownloads(context: android.content.Context): List<BrowserDownloadItem> =
+/**
+ * 合并两路下载来源（v3.5.0 #13）。
+ *
+ * ## 为什么是「合并」而不是「二选一」
+ *
+ * · **store 里有、DownloadManager 里没有**：blob:/data: 下载。那类内容不进网络栈，
+ *   是宿主自己写盘的，DownloadManager 完全不知道。而 dsh 的会话日志导出走的正是 blob。
+ * · **DownloadManager 里有、store 里没有**：应用升级前的老下载（那时还没有 store）。
+ *
+ * 只读一路就会漏掉另一路。所以两路都读、按文件名去重（同一文件在两处都有时以 store 为准，
+ * 因为 store 那条带的是我们自己记的状态与 URI）。
+ *
+ * ## 为什么「进行中」也列出来
+ *
+ * 用户点了下载、转去下载记录页，最想确认的就是「它到底在不在下」。
+ * 只列已完成会让那一页看起来像「点了没反应」。
+ */
+private fun mergeBrowserDownloads(
+    context: android.content.Context,
+    records: List<DownloadRecord>,
+): List<BrowserDownloadItem> {
+    val out = mutableListOf<BrowserDownloadItem>()
+    val seen = mutableSetOf<String>()
+
+    // ① store 为主：顺序即用户关心的顺序（新的在前）。
+    for (r in records) {
+        // 失败的不列：点开也没有文件，留着只会让用户以为「下过但找不到了」。
+        if (r.state == DownloadRecord.State.FAILED) continue
+        if (!seen.add(r.fileName)) continue
+        out += BrowserDownloadItem(
+            title = r.fileName,
+            uri = if (r.localUri.isNotEmpty()) android.net.Uri.parse(r.localUri) else null,
+            mime = r.mime.ifEmpty { "*/*" },
+            running = r.state == DownloadRecord.State.RUNNING,
+        )
+    }
+
+    // ② DownloadManager 补老记录（升级前下的、store 里没有的）。
     runCatching {
         val dm = context.getSystemService(android.content.Context.DOWNLOAD_SERVICE)
             as android.app.DownloadManager
         val q = android.app.DownloadManager.Query()
             .setFilterByStatus(android.app.DownloadManager.STATUS_SUCCESSFUL)
-        val out = mutableListOf<BrowserDownloadItem>()
         dm.query(q)?.use { c ->
             val titleCol = c.getColumnIndex(android.app.DownloadManager.COLUMN_TITLE)
             val idCol = c.getColumnIndex(android.app.DownloadManager.COLUMN_ID)
@@ -576,18 +683,20 @@ private fun loadBrowserDownloads(context: android.content.Context): List<Browser
             while (c.moveToNext()) {
                 val id = c.getLong(idCol)
                 val title = c.getString(titleCol) ?: continue
-                val mime = c.getString(mimeCol) ?: "*/*"
+                if (!seen.add(title)) continue
                 out += BrowserDownloadItem(
                     title = title,
                     // 用 DownloadManager 自己给的 content URI：它自带跨进程读授权，
                     // 而 COLUMN_LOCAL_URI 是 file:// 路径，Android 7+ 上接收方读不到。
                     uri = android.net.Uri.parse("content://downloads/all_downloads/$id"),
-                    mime = mime,
+                    mime = c.getString(mimeCol) ?: "*/*",
+                    running = false,
                 )
             }
         }
-        out
-    }.getOrDefault(emptyList())
+    }
+    return out
+}
 
 /** 溢出菜单里的一行文字项。 */
 @Composable

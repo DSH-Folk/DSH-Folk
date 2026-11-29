@@ -88,7 +88,7 @@ object SeamRegistry {
      * 给 null 它能直接显示「需要宿主 3.5.0」；抛异常会让整页崩掉；
      * 给占位实现则会让它以为能用，点下去才失败。
      */
-    fun admin(): AdminSeam? = providerOrNull()?.admin
+    fun admin(): AdminSeam? = provider?.admin
 
     fun backup(): BackupSeam = resolve(BackupSeam::class.java) {
         requireProvider().backup ?: UnavailableBackup
@@ -148,6 +148,9 @@ object SeamRegistry {
         override val runtime: RuntimeSeam = UnavailableRuntime
         override val event: EventSeam = UnavailableEvent
         override val capability: CapabilitySeam = UnavailableCapability
+        // admin 可空，兜底实现给 null —— 扩展据此显示「需要宿主 3.5.0」。
+        // 不能给一个空实现：那会让扩展以为能用，点下去才失败。
+        override val admin: AdminSeam? = null
         override val shell: ShellSeam = UnavailableShell
         override val device: DeviceSeam = UnavailableDevice
         override val ui: UiSeam = UnavailableUi

@@ -960,6 +960,86 @@ function render(f) {
     }
   }
 
+  // ── In-app browser control (dsh-browser) ──
+  //
+  // Why this section exists: `dsh-browser` is installed by an extension, and before this
+  // the prompt never mentioned it. An agent that cannot see a capability does not use it —
+  // it either gives up or hand-rolls something worse (curl against the page, or asking the
+  // user to click things manually).
+  //
+  // Emitted only when the extension is actually enabled. Advertising a command that is not
+  // in the container is worse than silence: the agent runs it, gets "command not found",
+  // and concludes the phone is broken.
+  if (f.browserBridge === true) {
+    lines.push('');
+    lines.push('## Controlling the in-app browser (dsh-browser)');
+    lines.push('');
+    lines.push(
+      'The app has an in-app browser (a WebView). `dsh-browser` drives it over the Chrome ' +
+        'DevTools Protocol. Reach for it when the task is about the page the user is looking ' +
+        'at: reading rendered content, running a snippet against the live DOM, or taking a ' +
+        'screenshot.'
+    );
+    lines.push('');
+    lines.push('Copy-paste examples:');
+    lines.push('```');
+    lines.push('dsh-browser targets            # list debuggable pages');
+    lines.push('dsh-browser version            # DevTools build info');
+    lines.push('dsh-browser eval "document.title"');
+    lines.push('dsh-browser shot /root/page.png');
+    lines.push('```');
+    lines.push('');
+    // The endpoint rule is the single most common way to get this wrong, so it gets its
+    // own paragraph instead of a trailing clause.
+    lines.push(
+      'No arguments are needed for the endpoint: the host runs a built-in CDP relay and ' +
+        '`dsh-browser` reads `cdpPort` / `cdpToken` from `/root/.dsh/fs-bridge.json` itself. ' +
+        'If those keys are ABSENT, the debug channel is off — say so and stop. Do not guess ' +
+        'a port. (`--endpoint http://127.0.0.1:<port>` exists only for a manual ' +
+        '`adb forward` when connecting from a computer.)'
+    );
+    lines.push('');
+    lines.push('Boundaries:');
+    lines.push(
+      '- `eval` runs inside the page, so it can read whatever the page can read — including ' +
+        'the user\'s logged-in session. Never exfiltrate page data.'
+    );
+    lines.push(
+      '- Only the page currently loaded in the app is reachable. There is no "open a new ' +
+        'tab": navigation is the user\'s action.'
+    );
+    lines.push(
+      '- A timeout means the page is stuck or the channel was closed. Report that; retrying ' +
+        'in a loop will not help.'
+    );
+  }
+
+  // ── Workflow automation (dsh-workflow) ──
+  //
+  // Only when the master switch is on: with it off every endpoint returns 403, so
+  // advertising the command would send the agent into a wall.
+  if (f.workflowCli === true) {
+    lines.push('');
+    lines.push('## Workflow automation (dsh-workflow)');
+    lines.push('');
+    lines.push(
+      '`dsh-workflow` builds and runs repeatable automations from a YAML DSL. Use it when the ' +
+        'user wants something to happen again later or on a schedule — not for a one-off ' +
+        'command (that is just bash).'
+    );
+    lines.push('');
+    lines.push('```');
+    lines.push('dsh-workflow list                 # existing workflows');
+    lines.push('dsh-workflow show <name>          # definition + last run');
+    lines.push('dsh-workflow run <name>           # run it now');
+    lines.push('```');
+    lines.push('');
+    lines.push(
+      'Read the DSL guide installed alongside the command before authoring a definition. ' +
+        'A malformed definition is rejected at `run` time, not when you write it.'
+    );
+  }
+
   return lines.join('\n');
 }
 

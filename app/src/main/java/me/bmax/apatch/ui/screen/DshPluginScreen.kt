@@ -36,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Segment
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -61,6 +62,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -114,7 +116,6 @@ import me.bmax.apatch.dsh.ext.ExtensionRegistry
 import me.bmax.apatch.dsh.ext.ExtensionSafetyGuard
 import me.bmax.apatch.dsh.ext.ExtensionUiRegistry
 import me.bmax.apatch.ui.component.AddMenuEntry
-import me.bmax.apatch.ui.component.ExtensionMarketSheet
 import me.bmax.apatch.ui.component.AddMenuFab
 import me.bmax.apatch.ui.component.DshPluginDetailSheet
 import me.bmax.apatch.ui.component.DshPluginProgressDialog
@@ -195,7 +196,6 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
     // 共用一个词会让「切页之后搜索框里还留着上一页的词、结果却是另一份列表」）
     var extensionFilter by rememberSaveable { mutableStateOf("") }
     // 扩展市场弹层开关（扩展页 ＋ 菜单里那颗）
-    var showMarket by remember { mutableStateOf(false) }
     // 扩展的链接安装 / 文件安装
     var showExtLinkInstall by remember { mutableStateOf(false) }
     var extLinkInput by remember { mutableStateOf("") }
@@ -423,32 +423,6 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
         )
     }
 
-    if (showMarket) {
-        androidx.compose.ui.window.Dialog(
-            onDismissRequest = { showMarket = false },
-            properties = androidx.compose.ui.window.DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
-            ),
-        ) {
-            androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
-                ExtensionMarketSheet(
-                    onDismiss = { showMarket = false },
-                    // 装完只重读列表、不自动启用：信任确认必须是用户看得见的那一步，
-                    // 市场替用户点掉它等于绕过「这个扩展将获得完整权限」的告知。
-                    onInstalled = { name ->
-                        // 市场装完同样要重启才跑得起来：扩展是 dex，宿主启动时才加载。
-                        // 这里只弹窗提示，**不**在这里 markSessionMutated ——
-                        // 回调给的是显示名，而「待重启」判据用的是 id，拿名字去标会标不上。
-                        // 新装的扩展本来就不在启动快照里，needsRestart 会自然判成待重启，
-                        // 不需要额外标记。
-                        restartPrompt = name
-                        extensionRefresh++
-                    },
-                )
-            }
-        }
-    }
 
     // 右上角电源按钮的确认框。
     //
@@ -560,7 +534,71 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                                 contentDescription = stringResource(CoreR.string.dsh_ext_restart_now),
                             )
                         }
+                        //
+                        // 「检查更新」：3.5.0 #1 从「扩展商店页」挪到这里。
+                        //
+                        // 检查在顶栏、更新按钮在卡片上 —— 分工的理由：
+                        // 「查」是一次网络请求，属于页面级动作（一次查全部）；
+                        // 「更新」是针对某一条的下载安装，属于卡片级动作。
+                        // 把两者都放顶栏就得先选扩展，多一步；都放卡片就得每张卡各发一次请求。
+                        //
+                        IconButton(
+                            enabled = !checking,
+                            onClick = {
+                                checking = true
+                                checkError = null
+                                scope.launch {
+                                    //
+                                    // 用 checkUpdates 而不是 fetchIndex：一次请求同时拿到
+                                    // 「目录」与「哪几条可更新」，省一次网络往返。
+                                    //
+                                    // 失败时**必须**把错误显示出来，不能当成"都是最新"——
+                                    // 那会让用户以为扩展生态停更了，而实际是自己网络不通。
+                                    //
+                                    me.bmax.apatch.dsh.ext.ExtensionMarket
+                                        .checkUpdates(context)
+                                        .fold(
+                                            onSuccess = { report ->
+                                                updates = report.updates
+                                                    .associate { it.entry.id to it.entry.version }
+                                                checkError = null
+                                                if (updates.isEmpty()) {
+                                                    snackBarHost.showSnackbar(
+                                                        context.getString(
+                                                            CoreR.string.dsh_ext_all_up_to_date,
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                            onFailure = { e ->
+                                                updates = emptyMap()
+                                                checkError = e.message ?: e.javaClass.simpleName
+                                            },
+                                        )
+                                    checking = false
+                                }
+                            },
+                        ) {
+                            if (checking) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Outlined.SystemUpdate,
+                                    contentDescription = stringResource(
+                                        CoreR.string.dsh_ext_check_updates,
+                                    ),
+                                )
+                            }
+                        }
                     }
+                    //
+                    // 上面那组（扩展页专属）的两颗按钮，顺序即优先级：
+                    //  - 电源按钮在最前：看完「待重启」标签后要立刻能按，是最需要的出口。
+                    //  - 「检查更新」在后：低频动作，且结果会显示在列表里。
+                    //
                     // 刷新只对插件那组有意义；脚本那组的「重读列表」在安装/删除后自己会做。
                     if (group == GROUP_PLUGINS) {
                         IconButton(onClick = { viewModel.refresh() }) {
@@ -712,11 +750,17 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                                 )
                             },
                         ),
-                        AddMenuEntry(
-                            icon = Icons.Outlined.Storefront,
-                            labelRes = CoreR.string.dsh_ext_market,
-                            onClick = { showMarket = true },
-                        ),
+                        //
+                        // 「扩展商店」入口在 3.5.0 移除了（#1）。
+                        //
+                        // 原因：它是一整个独立的全屏页面（ExtensionMarketSheet），
+                        // 而用户真正要做的事只有两件 —— 「装一个新的」和「更新已有的」。
+                        // 前者链接/文件两个入口已经覆盖（本地优先），后者现在直接在
+                        // 扩展页顶栏「检查更新」里做。多一个只能"逛"的页面，
+                        // 结果是用户每次都要先想"我该去哪一页"。
+                        //
+                        // 注意：`showMarket` 的 state 与 ExtensionMarketSheet 的渲染
+                        // 也一并删掉了 —— 留着不用的 state 会让下一个人以为还有入口。
                     ),
                 )
                 GROUP_PLUGINS -> AddMenuFab(
@@ -1218,6 +1262,26 @@ private fun ExtensionsPane(
     val configRecord = records.firstOrNull { it.id == configId }
         ?: (allRecords.firstOrNull { it.id == configId })
 
+    //
+    // ── 检查更新（3.5.0 #1：从「扩展商店页」挪到扩展页顶栏）──
+    //
+    // 快照存的是「id → 可更新到的新版本号」。空 = 没查过或全是最新。
+    //
+    // 为什么不存 MarketUpdate 整个对象：卡片只需要「有没有新版本 + 是多少」，
+    // 而 MarketUpdate 里带完整 MarketEntry（描述、sha256、大小…），
+    // 存进状态会让整份目录常驻内存，且列表重读后还要跟它同步。
+    //
+    var updates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var checking by remember { mutableStateOf(false) }
+    // 检查失败的原因。null = 没有错误。
+    //
+    // 不用 snackbar 而是塞在列表顶部：这条信息要能**持续可见**（用户可能正在滚动找
+    // 那个要更新的扩展），而 snackbar 几秒就没了，滚走再回来就不知道刚才为什么失败。
+    var checkError by remember { mutableStateOf<String?>(null) }
+    // 正在更新哪一条（同一时刻只允许一条：安装是重 IO，并发几条只会互相拖慢，
+    // 且用户看不出进度是哪条的）。
+    var updatingId by remember { mutableStateOf<String?>(null) }
+
     // 「移除」的二次确认态：存扩展 id，同一时刻最多一项是红的。
     // 范式与下方插件列表的 pendingUninstall 完全一致（第一下只变红、第二下才执行，
     // 点别处 / 8 秒 / 滚动 / 列表重读都会复位）。同一页里两种「移除」手感不同是最糟的。
@@ -1249,6 +1313,27 @@ private fun ExtensionsPane(
             ExtensionSafeModeBanner(
                 reason = safeReason,
                 onReenable = { confirmReenable = true },
+            )
+        }
+        //
+        // 检查更新失败时的横幅。
+        //
+        // 为什么不用 snackbar：这条信息要**持续可见** —— 用户可能正在滚动找那个要更新的
+        // 扩展，snackbar 几秒就没了，滚走再回来就不知道刚才为什么失败。
+        //
+        // 为什么必须显示而不是静默：把网络失败当成"都是最新"，用户会以为扩展生态
+        // 停更了，而实际是自己网络不通（ExtensionMarket 的 KDoc 里记着这个坑）。
+        //
+        checkError?.let { err ->
+            ExtensionUpdateErrorBanner(
+                message = err,
+                onRetry = {
+                    // 重试 = 把错误清掉并重新走一次检查。
+                    // 这里不直接调检查逻辑（那要重复一整段协程），而是让用户
+                    // 再点一次顶栏按钮 —— 错误横幅只负责"告诉"，动作仍由顶栏那个入口承担，
+                    // 保持"一个动作一个入口"。
+                    checkError = null
+                },
             )
         }
         if (records.isEmpty()) {
@@ -1301,6 +1386,61 @@ private fun ExtensionsPane(
                     ExtensionItem(
                         record = record,
                         removeArmed = pendingUninstall == record.id,
+                        newVersion = updates[record.id],
+                        updating = updatingId == record.id,
+                        onUpdate = {
+                            updatingId = record.id
+                            scope.launch {
+                                //
+                                // 走 ExtensionMarket.install：它内部已含
+                                // 镜像回退 + SHA-256 校验 + 解包，与市场页用的是同一条路。
+                                // 不在这里另写一份下载逻辑 —— 那样两边的校验强度会漂。
+                                //
+                                // 目录用 lastIndex()（checkUpdates 刚填过）；
+                                // 为空说明用户跳过了检查直接点更新（不可能，按钮只在查到后出现），
+                                // 但空目录时**重新拉一次**比抛错好 —— 那是可自愈的状态。
+                                //
+                                val entries = me.bmax.apatch.dsh.ext.ExtensionMarket
+                                    .lastIndex()
+                                    .ifEmpty {
+                                        me.bmax.apatch.dsh.ext.ExtensionMarket
+                                            .fetchIndex()
+                                            .getOrElse { emptyList() }
+                                    }
+                                val entry = entries.firstOrNull { it.id == record.id }
+                                if (entry == null) {
+                                    snackBarHost.showSnackbar(
+                                        context.getString(
+                                            CoreR.string.dsh_ext_update_no_entry,
+                                        ),
+                                    )
+                                    updatingId = null
+                                    return@launch
+                                }
+                                me.bmax.apatch.dsh.ext.ExtensionMarket
+                                    .install(context, entry)
+                                    .fold(
+                                        onSuccess = {
+                                            // 更新成功：从"可更新"表里摘掉这一条，
+                                            // 并重读列表（磁盘上的 manifest 已经变了）。
+                                            //
+                                            // 不用重新 checkUpdates：那要多发一次网络请求，
+                                            // 而"刚装的这个已经是最新"是确定的 ——
+                                            // 摘掉它就够了，其余条目的结论不受影响。
+                                            updates = updates - record.id
+                                            refreshTick++
+                                            // 扩展是 dex，宿主启动时才加载 → 必须重启才生效。
+                                            onRequestRestart(entry.name)
+                                        },
+                                        onFailure = { e ->
+                                            snackBarHost.showSnackbar(
+                                                e.message ?: e.javaClass.simpleName,
+                                            )
+                                        },
+                                    )
+                                updatingId = null
+                            }
+                        },
                         // 判据在 ExtensionEngine 里（启动快照 vs 当前 enabled + 本次会话装/更/卸）。
                         // 放那边是因为它需要的是进程级状态，界面不该自己拼。
                         pendingRestart = ExtensionEngine.needsRestart(record.id, record.enabled),
@@ -1573,6 +1713,16 @@ private fun ExtensionItem(
     removeArmed: Boolean,
     /** 这个扩展的状态改了但还没生效（重启才生效）。 */
     pendingRestart: Boolean,
+    /**
+     * 可更新到的新版本号；null = 这条没有更新（没检查过 / 已是最新 / 市场里没有）。
+     *
+     * 传 String 而不是 Boolean：卡片上要显示「v2.1.0 → v2.2.0」，
+     * 只说"有更新"用户还得自己去市场页看新版本是多少。
+     */
+    newVersion: String? = null,
+    /** 正在更新这一条（下载 + 安装中）。 */
+    updating: Boolean = false,
+    onUpdate: () -> Unit = {},
     onToggle: (Boolean) -> Unit,
     onRemoveClick: () -> Unit,
     onConfigClick: () -> Unit,
@@ -1709,6 +1859,48 @@ private fun ExtensionItem(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ExtensionConfigEntry(onClick = onConfigClick)
+                //
+                // 「更新」按钮（3.5.0 #1）。只在**查到了新版本**时出现。
+                //
+                // 为什么不常驻：一颗永远灰着的「更新」按钮会让用户以为功能坏了。
+                // 不显示 = 没有更新，这是最清楚的表达。
+                //
+                // 位置在「配置」与「移除」之间：移除是最危险的动作，保持在最右（
+                // 与防误触的既有布局一致）；更新是正向动作，靠近配置一侧。
+                //
+                if (newVersion != null) {
+                    TextButton(
+                        onClick = onUpdate,
+                        enabled = !updating,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.tertiary,
+                        ),
+                    ) {
+                        if (updating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(Icons.Outlined.SystemUpdate, null, Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.size(6.dp))
+                        //
+                        // 文案带版本号：「更新」两个字说不出"会变成什么"。
+                        // 用「v2.1.0 → v2.2.0」的形式，用户能自己判断这次值不值得更。
+                        //
+                        Text(
+                            if (updating) {
+                                stringResource(CoreR.string.dsh_ext_updating)
+                            } else {
+                                stringResource(
+                                    CoreR.string.dsh_ext_update_to,
+                                    newVersion,
+                                )
+                            },
+                        )
+                    }
+                }
                 // 两段式：第一下只把按钮变红（确认移除），第二下才真的删；
                 // contentColor 同时管住图标与文字，默认的 primary 就是原来的蓝色。
                 TextButton(
@@ -1729,6 +1921,46 @@ private fun ExtensionItem(
                         ),
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 检查更新失败的横幅。
+ *
+ * 与 [ExtensionSafeModeBanner] 同一套视觉语言（同色系、同圆角、同内边距），
+ * 因为它们在页面上是同一类东西：「这条信息你需要知道，它不是列表内容」。
+ *
+ * 用 errorContainer 而不是普通 surface：检查失败是**异常状态**，用户需要立刻注意到。
+ */
+@Composable
+private fun ExtensionUpdateErrorBanner(
+    message: String,
+    onRetry: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(20.dp))
+            Spacer(Modifier.size(12.dp))
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.size(8.dp))
+            TextButton(onClick = onRetry) {
+                Text(stringResource(CoreR.string.dsh_ext_restart_later))
             }
         }
     }

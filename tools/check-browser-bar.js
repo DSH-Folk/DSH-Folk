@@ -34,9 +34,64 @@ const BAR = read("app/src/main/java/me/bmax/apatch/ui/WebUiBrowserBar.kt");
 const STR_ZH = read("core-res/src/main/res/values-zh-rCN/dsh_strings.xml");
 const STR_EN = read("core-res/src/main/res/values/dsh_strings.xml");
 
-/** 剥掉注释：判断「代码里有没有」必须扫剥过的文本，KDoc 里会提到被禁的写法。 */
+/**
+ * 剥掉注释：判断「代码里有没有」必须扫剥过的文本，KDoc 里会提到被禁的写法。
+ *
+ * ## 为什么不能用正则一把梭（v3.5.0 踩到）
+ *
+ * 最朴素的写法是 src.replace 掉块注释，但它**不认字符串字面量**。
+ * 本文件里有一处 MIME 兜底字面量（星号-斜杠-星号），它内部的「斜杠+星号」
+ * 被当成块注释开头，于是从那里到**下一个**「星号+斜杠」之间的 1254 个字符全被吃掉
+ * （实测跨了 7 行，正好把 mergeBrowserDownloads 里的 DownloadManager 与
+ * STATUS_SUCCESSFUL 吞掉）。
+ *
+ * 后果不是漏检而是**假红**：源码明明有 DownloadManager，门禁却说没有，
+ * 于是「两路合并」那几条断言全部失败，看起来像实现错了。这比漏检更难查 ——
+ * 人会先去怀疑实现，而不是怀疑剥注释函数。
+ *
+ * 所以这里改成状态机：逐字符走，进字符串/字符字面量后不再把「斜杠+星号」当注释开头。
+ */
 function code(src) {
-  return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const next = src[i + 1];
+    if (c === "/" && next === "/") {
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    if (c === '"') {
+      out += c; i++;
+      while (i < n) {
+        if (src[i] === "\\") { out += src[i] + (src[i + 1] ?? ""); i += 2; continue; }
+        out += src[i];
+        if (src[i] === '"') { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (c === "'") {
+      out += c; i++;
+      while (i < n) {
+        if (src[i] === "\\") { out += src[i] + (src[i + 1] ?? ""); i += 2; continue; }
+        out += src[i];
+        if (src[i] === "'") { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
 }
 const BAR_CODE = code(BAR);
 
@@ -51,8 +106,19 @@ function ok(cond, msg) {
 // ───────────────── 栏位顺序 ─────────────────
 console.log("\u2500 #7 顶栏栏位：主页 / 胶囊地址栏 / 新建 / 标签 / 溢出");
 
+/**
+ * 找 BrowserOverflowMenu 的**定义**起点。
+ *
+ * 不写死 private：v3.5.0 #5 把它提成 internal（宿主要把它画在整屏 Box 里），
+ * 写死可见性会让锚点失效 —— 而锚点失效时 barFn 变成空串，
+ * 后面所有顺序断言都会**静默通过**（门禁铁律第 1 条说的正是这种失效）。
+ */
+const menuFnStart = () => {
+  const m = /(?:internal|private|public)\s+fun BrowserOverflowMenu\(/.exec(BAR_CODE);
+  return m ? m.index : -1;
+};
 const barFnStart = BAR_CODE.indexOf("internal fun WebUiBrowserBar(");
-const barFnEnd = BAR_CODE.indexOf("private fun BrowserOverflowMenu(");
+const barFnEnd = menuFnStart();
 const barFn = barFnStart > 0 && barFnEnd > barFnStart
   ? BAR_CODE.slice(barFnStart, barFnEnd)
   : "";
@@ -81,7 +147,10 @@ ok(/\.weight\(1f\)[\s\S]{0,80}\.clip\(CircleShape\)/.test(barFn),
 console.log("\u2500 反向：前进/刷新/信息 不该还占着栏位");
 
 const posMenuCall = at("BrowserOverflowMenu(");
-ok(posMenuCall > 0, "栏上调用了 BrowserOverflowMenu");
+// v3.5.0 #5：菜单本体由宿主画在整屏 Box 里（遮罩要吃掉落在网页上的点击），
+// 所以栏上只剩**触发按钮**。判据改成「栏上有触发按钮且把展开请求交给宿主」。
+ok(/IconButton\(onClick = \{ onMenuOpenChange\(true\) \}\)/.test(barFn),
+  "栏上有溢出菜单触发按钮，且把展开请求交给宿主（onMenuOpenChange(true)）");
 for (const pair of [
   ["Icons.AutoMirrored.Outlined.ArrowForward", "前进"],
   ["Icons.Outlined.Refresh", "刷新"],
@@ -94,7 +163,7 @@ for (const pair of [
 // ───────────────── 溢出菜单收容了哪些动作 ─────────────────
 console.log("\u2500 溢出菜单：五个动作都必须真的接上回调");
 
-const menuStart = BAR_CODE.indexOf("private fun BrowserOverflowMenu(");
+const menuStart = menuFnStart();
 const menuEnd = BAR_CODE.indexOf("private fun BrowserMenuItem(");
 const menuFn = menuStart > 0 && menuEnd > menuStart ? BAR_CODE.slice(menuStart, menuEnd) : "";
 ok(menuFn.length > 0, "找得到 BrowserOverflowMenu 函数体");
@@ -136,10 +205,10 @@ for (const icon of [
 // ───────────────── #8 动效 ─────────────────
 console.log("\u2500 #8 菜单动效：从顶部展开 / 向顶部收起");
 
-ok(/expandVertically\([\s\S]{0,200}?expandFrom\s*=\s*Alignment\.Top/.test(menuFn),
-  "expandVertically 的 expandFrom == Alignment.Top（写成 Bottom 会从底部撑开，与锚点相反）");
-ok(/shrinkVertically\([\s\S]{0,200}?shrinkTowards\s*=\s*Alignment\.Top/.test(menuFn),
-  "shrinkVertically 的 shrinkTowards == Alignment.Top（收回方向必须与展开一致）");
+ok(/expandVertically\([\s\S]{0,400}?expandFrom\s*=\s*Alignment\.Bottom/.test(menuFn),
+  "expandVertically 的 expandFrom == Alignment.Bottom（v3.5.0 #5：从底边向上展开）");
+ok(/shrinkVertically\([\s\S]{0,400}?shrinkTowards\s*=\s*Alignment\.Bottom/.test(menuFn),
+  "shrinkVertically 的 shrinkTowards == Alignment.Bottom（收回方向必须与展开一致）");
 ok(/fadeIn\(/.test(menuFn), "展开时有淡入");
 ok(/fadeOut\(/.test(menuFn), "收起时有淡出");
 ok(/FastOutSlowInEasing/.test(menuFn),
@@ -183,24 +252,22 @@ ok(/visibleState\s*=\s*transition/.test(menuFn) && !/\bvisible\s*=/.test(menuFn)
 ok(!/if\s*\(\s*expanded\s*\)\s*\{/.test(menuFn),
   "Popup 的挂载条件不是裸 expanded（绑在它上面就没有「等动画播完」这一步）");
 
-// ───────────────── 下载列表接了真数据 ─────────────────
-console.log("\u2500 下载列表：查 DownloadManager，不是硬编码空列表");
+// ───────────────── 下载记录：store 为主 + DownloadManager 补老记录（v3.5.0 #13）─────────────────
+console.log("\u2500 下载记录：读 store 合并 DownloadManager");
 
-ok(/fun loadBrowserDownloads\(/.test(BAR_CODE), "有 loadBrowserDownloads()");
-ok(/DownloadManager\.Query\(\)/.test(BAR_CODE), "真的构造了 DownloadManager.Query()");
-ok(/STATUS_SUCCESSFUL/.test(BAR_CODE), "只列已完成的下载（进行中的点开没有文件）");
-ok(/dm\.query\(q\)/.test(BAR_CODE), "真的执行了 query（构造了 Query 却不查等于没做）");
-// 判据：函数体里必须**同时**出现 Query() 与 query( —— 且二者之间没有提前 return emptyList。
+// 判据从「只查 DownloadManager」改成「两路合并」：
 //
-// 第一版只查了「不是形如 = emptyList()」，被 `if (true) return emptyList()` 绕过
-// （变异测试确认过：那次是 GREEN）。改成查函数体内部有没有在 query 之前就返回空。
-const dlFrom = BAR_CODE.indexOf("private fun loadBrowserDownloads(");
-const dlBody = dlFrom > 0 ? BAR_CODE.slice(dlFrom) : "";
-const dlQueryAt = dlBody.indexOf("dm.query(q)");
-const dlEarlyReturn = dlBody.indexOf("return emptyList()");
-ok(dlQueryAt > 0, "loadBrowserDownloads 里真的执行了 dm.query(q)");
-ok(dlEarlyReturn === -1 || dlEarlyReturn > dlQueryAt,
-  "loadBrowserDownloads 没有在 query 之前就 return emptyList()（那样弹窗永远显示「还没有下载」）");
+// #13 要求 http(s) 与 blob:/data: 写**同一数据源**。blob 下载不进 DownloadManager
+// （那类内容不进网络栈，是宿主自己写盘的），所以必须有自己的 store；
+// 同时升级前的老下载只在 DownloadManager 里，两路都要读。
+ok(/fun mergeBrowserDownloads\(/.test(BAR_CODE), "有 mergeBrowserDownloads()（两路合并）");
+ok(/DownloadRecordStore\.records/.test(BAR_CODE),
+  "读 DownloadRecordStore.records（blob 下载只在这份记录里，DownloadManager 没有）");
+ok(/DownloadManager\.Query/.test(BAR_CODE), "仍构造 DownloadManager.Query（补升级前的老记录）");
+ok(/dm\.query\(q\)/.test(BAR_CODE), "真的执行了 query（构造了 Query 却不查等于没做）");
+ok(/DownloadRecordStore/.test(BAR_CODE) && /DownloadManager\.Query/.test(BAR_CODE),
+  "store 与 DownloadManager 两路都在（只留一路会漏掉另一路的下载）");
+ok(/State\.RUNNING/.test(BAR_CODE), "进行中的记录也会出现在列表里");
 
 // ───────────────── 字符串 ─────────────────
 console.log("\u2500 字符串：中英各一份");
@@ -248,13 +315,27 @@ console.log("\n── #6/H5 小窗尺寸变化与视口重排 ──");
 {
   const MAIN = read("app/src/main/java/me/bmax/apatch/ui/DshWebUiActivity.kt");
 
-  // 取 addOnLayoutChangeListener 的回调体：从注册处到 syncInsetsFromLayout 那一行之后。
-  // 锚点用 addOnLayoutChangeListener，它是这个修复的唯一入口。
+  // 取 addOnLayoutChangeListener 的回调体。
+  //
+  // 结束锚点不能用 loadUrl( —— v3.5.0 #4 把这段监听抽成了 attachInsetLayoutListener()
+  // 函数（原来它内联在新建 WebView 的分支里，恢复标签那条路一个监听都没挂），
+  // 于是 loadUrl 已经跑到函数**前面**去了，用它当结束锚点会切出空串。
   const regAt = MAIN.indexOf("addOnLayoutChangeListener {");
-  const regEnd = MAIN.indexOf("loadUrl(", regAt);
-  const layoutCb = regAt >= 0 && regEnd > regAt ? MAIN.slice(regAt, regEnd) : "";
+  const cbTail = MAIN.indexOf("if (sizeChanged) notifyViewportResize()", regAt);
+  const regEnd = cbTail > regAt ? MAIN.indexOf("}", cbTail) : -1;
+  const layoutCb = regAt >= 0 && regEnd > regAt ? MAIN.slice(regAt, regEnd + 1) : "";
 
   ok(layoutCb.length > 0, "找到 addOnLayoutChangeListener 回调体");
+
+  // 恢复已有标签也必须挂监听（v3.5.0 #4，修 3.4.0 P3 已知限制）。
+  //
+  // 3.4.0 只在新分支挂，于是「切回一个之前建过的标签」时页面不会重算顶部内边距 ——
+  // 系统已把窗口下推，却没人告诉页面，表现是顶部多一段空白，且时有时无。
+  ok(/attachInsetLayoutListener\(/.test(MAIN),
+    "监听抽成 attachInsetLayoutListener() 函数（内联在新建分支里就一定会漏掉恢复分支）");
+  const attachCalls = (MAIN.match(/attachInsetLayoutListener\(/g) || []).length;
+  ok(attachCalls >= 2,
+    "attachInsetLayoutListener 调用 >= 2 处（实到 " + attachCalls + "）：新建与恢复两条分支都要挂");
 
   // 1. 去重条件必须同时看 top 与尺寸。
   //
@@ -328,7 +409,15 @@ console.log("\n── #6/H5 小窗尺寸变化与视口重排 ──");
   ok(/super\.onConfigurationChanged\(/.test(occBody), "先调 super（之后 requestLayout 才算得出新尺寸）");
   ok(/requestLayout\(\)/.test(occBody), "配置变化后 requestLayout");
   ok(/notifyViewportResize\(\)/.test(occBody), "配置变化后通知前端重排");
-  ok(/syncInsetsFromLayout\(\)/.test(occBody), "配置变化后重算内边距（转屏后挖孔/导航栏换边）");
+  // v3.5.0 #4：配置变化时改成调 restoreEdgeToEdge() —— 它内部串好了
+  // 「设 decorFitsSystemWindows(false) -> requestApplyInsets -> syncInsetsFromLayout」，
+  // 而转屏/折叠/自由窗口改尺寸时 ROM 会把 fitsSystemWindows 重算回「普通窗口」，
+  // 只调 syncInsetsFromLayout 是不够的（原生那一次下推没人撤销）。
+  //
+  // 判据是「直接调 syncInsetsFromLayout 或 调 restoreEdgeToEdge」，
+  // 而不是放宽成「文件里出现过 syncInsetsFromLayout」。
+  ok(/syncInsetsFromLayout\(\)/.test(occBody) || /restoreEdgeToEdge\(\)/.test(occBody),
+    "配置变化后重算内边距（直接 syncInsetsFromLayout 或经 restoreEdgeToEdge 串好的三步）");
 
   // 6. 视口脚本本身：必须读真实尺寸并派发标准 resize。
   //

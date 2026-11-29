@@ -48,6 +48,27 @@ class DshWebTab(
     var loading by mutableStateOf(false)
 
     /**
+     * 这个标签是否停在「新标签页主页」上（v3.5.0 #6）。
+     *
+     * ## 为什么必须按标签记
+     *
+     * 原来这是 Activity 里的一个 `var showNewTabHome by remember { mutableStateOf(false) }`
+     * —— **全局单值**。于是「在标签 A 新建一个标签 B，B 停在主页，再切回 A」时，
+     * 那个布尔仍是 true，A 上面就叠出了一层新标签主页：用户看到的是 A 的地址、
+     * A 的标题，页面却被一张空白主页盖住。
+     *
+     * 它描述的是「**这个**标签还没导航过」，本来就是标签级状态。
+     *
+     * ## 什么时候置 false
+     *
+     * 该标签发生**任意**导航时：地址栏提交、点链接、页面自己跳转（onPageStarted 里统一清）。
+     * 不是「切标签时清」—— 从 A 切到 B 再切回 A，A 若还停在主页就该继续显示主页。
+     *
+     * 用 mutableStateOf 而不是普通 var：切换标签时 UI 要按新值重组。
+     */
+    var showHome by mutableStateOf(false)
+
+    /**
      * 这个标签的 WebView 当前是否挂着宿主 JS 桥（BlobBridge / UserscriptBridge）。
      *
      * **必须按标签记**：桥只能在回环页挂着 —— 外站拿到 BlobBridge 就能往磁盘写文件。
@@ -106,6 +127,14 @@ class DshWebTabStore(initialUrl: String) {
 
     init {
         val first = DshWebTab(nextId++, initialUrl)
+        // 第一个标签也停在「还没导航过」的初始态。
+        //
+        // 漏了这句会出现「刚进浏览器模式，第一个标签不显示主页」——
+        // 因为它和「新建的标签」在语义上是同一种状态，只是创建路径不同。
+        // 注意：初始标签的 initialUrl 是 DSH 首页（不是 about:blank），
+        // 所以它的 showHome 只会影响「用户还没导航时要不要盖一层主页」。
+        // 实际行为由渲染条件（activeTab?.showHome == true）决定，见 DshWebUiActivity。
+        first.showHome = true
         tabs.add(first)
         activeId = first.id
     }
@@ -121,6 +150,9 @@ class DshWebTabStore(initialUrl: String) {
     fun newTab(url: String): DshWebTab? {
         if (tabs.size >= DshWebTab.MAX_TABS) return null
         val t = DshWebTab(nextId++, url)
+        // 新标签**总是**停在主页（v3.5.0 #6）：用户点「+」的意图是"开个空白页输网址"，
+        // 不是"再开一个和现在一样的 dsh 界面"。主页覆盖层负责让他输地址。
+        t.showHome = true
         tabs.add(t)
         activeId = t.id
         return t

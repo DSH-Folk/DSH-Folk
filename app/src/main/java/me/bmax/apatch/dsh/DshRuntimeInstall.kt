@@ -59,26 +59,55 @@ object DshRuntimeInstall {
     }
 
     /**
-     * 把端口 + token（以及 WebView 调试 socket 名）写进容器内配置文件。
+     * 把端口 + token（以及 WebView 调试相关字段）写进容器内配置文件。
      *
      * `dsh-fs` / `dsh-saf` / `dsh-native` / `dsh-browser` 都读这一份。
      *
-     * 调试 socket 名只在开着时才写：没开的时候容器里根本连不上，
-     * 写一个空名字只会让 `dsh-browser` 报"找不到"，不如不写、让它报"没启用"。
+     * ## 三个调试相关键的写入策略（v3.5.0 契约第二节）
+     *
+     * `webviewSocket` / `cdpPort` / `cdpToken` **只在 WebView 调试通道开着时才写**，
+     * 关着时这三个键**整个不出现**。
+     *
+     * 为什么不写空值：空值让 CLI 无法区分「没启用」与「启用了但坏了」，而这两种情况的
+     * 处置完全相反（前者去开开关，后者去查为什么连不上）。缺键是明确的「没启用」信号。
+     *
+     * ## CDP 字段从哪来
+     *
+     * 契约要求「签名加两个可空参数」，这里保留 `cdpPort` / `cdpToken` 作为**显式覆盖**：
+     * 传了就用传的（测试、或将来有别的启动路径要指定端口），不传（= 0 / 空）就自动
+     * 向 [DshCdpBridge.syncWith] 要当前值。
+     *
+     * 为什么默认走 syncWith 而不是让调用方自己算：本函数是唯一写这份配置的地方，
+     * 让转发器的启停与文件内容在这里绑死，就不会出现「文件写着 cdpPort、转发器其实没起」
+     * 那种最难排查的组合。
+     *
+     * @param cdpPort 显式指定端口；0 = 自动（按调试开关启停转发器）
+     * @param cdpToken 显式指定 token；空 = 自动。**绝不打印进日志**
      */
-    internal fun writeFsBridgeConfig(port: Int, token: String) {
+    internal fun writeFsBridgeConfig(port: Int, token: String, cdpPort: Int = 0, cdpToken: String = "") {
         runCatching {
             DshEnv.fsBridgeConfig(K.appContext).parentFile?.mkdirs()
             val socket = DshEnv.webviewDebugSocket(K.appContext)
-            val extra = if (socket.isNotEmpty()) {
-                ",\"webviewSocket\":\"" + socket + "\""
-            } else {
-                ""
+            // 用 JSONObject 而不是手拼字符串：手拼版本里 token 与 socket 名都来自
+            // 外部（prefs / 随机生成），一旦哪天出现引号或反斜杠就会写出坏 JSON，
+            // 而坏 JSON 的表现是「所有桥同时失效」——那种故障最难定位。
+            val obj = JSONObject()
+            obj.put("port", port)
+            obj.put("token", token)
+            if (socket.isNotEmpty()) {
+                obj.put("webviewSocket", socket)
+                // 显式传入优先；否则问转发器要当前值（它会按调试开关自动启停）。
+                val auto = if (cdpPort > 0 && cdpToken.isNotEmpty()) {
+                    cdpPort to cdpToken
+                } else {
+                    runCatching { DshCdpBridge.syncWith(K.appContext) }.getOrDefault(0 to "")
+                }
+                if (auto.first > 0 && auto.second.isNotEmpty()) {
+                    obj.put("cdpPort", auto.first)
+                    obj.put("cdpToken", auto.second)
+                }
             }
-            DshEnv.fsBridgeConfig(K.appContext).writeText(
-                "{\"port\":$port,\"token\":\"$token\"" + extra + "}",
-                StandardCharsets.UTF_8,
-            )
+            DshEnv.fsBridgeConfig(K.appContext).writeText(obj.toString(), StandardCharsets.UTF_8)
         }
     }
 

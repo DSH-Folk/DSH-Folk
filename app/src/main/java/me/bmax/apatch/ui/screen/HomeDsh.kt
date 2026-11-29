@@ -8,6 +8,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,6 +62,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -141,6 +149,14 @@ fun HomeScreenDsh(
         var showInstallConfirm by remember { mutableStateOf(false) }
         var showInstalledPrompt by remember { mutableStateOf(false) }
         var showRestartConfirm by remember { mutableStateOf(false) }
+        //
+        // 停止的确认框：3.5.0 起「停止」从独立按钮挪到**长按重启**。
+        //
+        // 为什么长按也要确认：长按本身只是"不太可能误触"，不是"不会误触"——
+        // 而停止会杀掉容器里所有进程（正在跑的任务、未保存的编辑内容全没）。
+        // 一次误触的代价与重启同级，所以给同级的确认。
+        //
+        var showStopConfirm by remember { mutableStateOf(false) }
         // 这次安装是不是**我**发起的：不加它的话，进页面时只要已装就会弹完成提示。
         var installPending by remember { mutableStateOf(false) }
         // 预装插件勾选框。
@@ -166,7 +182,7 @@ fun HomeScreenDsh(
             version = state.runtimeVersion,
             webUrl = state.webUrl,
             onStart = { HarnessService.start(context) },
-            onStop = { HarnessService.stop(context) },
+            onStopRequested = { showStopConfirm = true },
             onRestart = { DshRuntime.restart() },
             onOpenWeb = { uiState.openWeb() },
             onInstall = {
@@ -359,6 +375,32 @@ fun HomeScreenDsh(
             )
         }
 
+        //
+        // 停止的确认框（长按重启触发）。
+        //
+        // 与重启确认**分开一个弹窗**，不是复用：两者标题/正文/确认词都不同，
+        // 复用就要传一堆参数，而且"停止"的危险性描述（进程被杀、未保存内容丢失）
+        // 与重启并不完全一样 —— 重启会再起来，停止不会。
+        //
+        if (showStopConfirm) {
+            AlertDialog(
+                onDismissRequest = { showStopConfirm = false },
+                title = { Text(stringResource(CoreR.string.dsh_stop_confirm_title)) },
+                text = { Text(stringResource(CoreR.string.dsh_stop_confirm_body)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showStopConfirm = false
+                        HarnessService.stop(context)
+                    }) { Text(stringResource(CoreR.string.dsh_stop)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showStopConfirm = false }) {
+                        Text(stringResource(CoreR.string.dsh_install_confirm_cancel))
+                    }
+                },
+            )
+        }
+
         // 实际运行时：**直接读已经算好的 state**，不再现算。
         //
         // effectiveRuntimeId() 内部是 runtime() → Chroot.available() → PrivilegedShell.reach()
@@ -530,7 +572,14 @@ private fun DshHeroCard(
     version: String?,
     webUrl: String,
     onStart: () -> Unit,
-    onStop: () -> Unit,
+    /**
+     * 请求停止（**长按重启按钮**触发）。
+     *
+     * 3.5.0 起没有独立的「停止」按钮了：两个并排按钮里，停止的破坏力与重启同级
+     * （都杀容器进程），却只占一个普通按钮位，误触代价很高。挪到长按之后，
+     * 它从"手滑就点到"变成"要刻意按住"，同时界面少一个按钮。
+     */
+    onStopRequested: () -> Unit,
     onRestart: () -> Unit,
     onOpenWeb: () -> Unit,
     /** 「安装」：未装时点主按钮。与启动分开，装完由用户在弹窗里决定要不要启动。 */
@@ -596,15 +645,38 @@ private fun DshHeroCard(
                     color = content,
                 )
                 Spacer(Modifier.height(6.dp))
+                //
+                // 两行分工（3.5.0 #10）：
+                //   第一行 = **阶段**（「准备中…」「启动中…」这类粗粒度状态）+ 版本号
+                //   第二行 = **当前正在处理的具体事务**（「挂载容器…」「等待服务端口…」）
+                //
+                // 3.5.0 之前两行常常一模一样：message 里写的就是阶段名（比如 PREPARING
+                // 期间 message = 「准备中…」），于是卡片上出现两个「准备中…」，用户读到的
+                // 信息量是 1 而不是 2 —— 那正是 #10 要消除的重复。
+                //
+                // 所以这里做一次**去重**：message 与阶段标签相同（或阶段标签是它的前缀）
+                // 时不渲染第二行。判据用 startsWith 而不是 ==，因为 message 常带尾缀
+                // （「准备中…」vs「准备中…（第 2 步）」），那种情况仍然算重复。
+                //
+                // 注意：message 是**已本地化**的字符串（宿主写入时走 i18n），
+                // 这里直接比较即可，不要再 map 一遍。
+                //
+                val stageLabel = phaseLabel(phase, installed)
+                val titleLine = stageLabel + (version?.let { " · v$it" } ?: "")
                 Text(
-                    text = phaseLabel(phase, installed) + (version?.let { " · v$it" } ?: ""),
+                    text = titleLine,
                     style = MaterialTheme.typography.titleSmall,
                     color = content.copy(alpha = 0.9f),
                 )
-                if (message.isNotEmpty()) {
+                // 去重：只在 message 提供了**新信息**时才渲染第二行。
+                // 空串、与阶段标签相同、以阶段标签开头 —— 都算没有新信息。
+                val detailLine = message.takeIf {
+                    it.isNotBlank() && !it.startsWith(stageLabel)
+                }
+                if (detailLine != null) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = message,
+                        text = detailLine,
                         style = MaterialTheme.typography.bodySmall,
                         color = content.copy(alpha = 0.85f),
                         maxLines = 3,
@@ -636,15 +708,59 @@ private fun DshHeroCard(
                             Spacer(Modifier.width(6.dp))
                             Text(stringResource(CoreR.string.dsh_open_webui))
                         }
-                        OutlinedButton(onClick = onRestartRequested) {
-                            Icon(Icons.Outlined.RestartAlt, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(stringResource(CoreR.string.dsh_restart))
-                        }
-                        OutlinedButton(onClick = onStop) {
-                            Icon(Icons.Outlined.Stop, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(stringResource(CoreR.string.dsh_stop))
+                        //
+                        // 「重启」= 短按确认重启；「停止」= 长按（见 onStopRequested 的说明）。
+                        //
+                        // 为什么不用 OutlinedButton：Button/OutlinedButton 的 onClick 走
+                        // clickable，没有长按回调。要长按就得自己铺一个 Surface +
+                        // combinedClickable —— 保留 OutlinedButton 的外观（描边、圆角、
+                        // 高度、内边距）以便与旁边那个 Button 对齐。
+                        //
+                        //
+                        // 为什么不用 OutlinedButton：Button / OutlinedButton 的 onClick 走
+                        // clickable，**没有长按回调**。要长按就得自己铺一层 Box +
+                        // combinedClickable，并手写描边/圆角/内边距去对齐旁边那个 Button。
+                        //
+                        // 也不能用 `Surface(onClick = ...)` 再套 combinedClickable ——
+                        // 两层点击会互相抢事件，短按被消费两次（弹两次确认框）。
+                        // 所以这里只有**一层**：Box + combinedClickable 负责全部点击，
+                        // 外观由 background/border/padding 手动给。
+                        //
+                        val haptic = LocalHapticFeedback.current
+                        val restartLabel = stringResource(CoreR.string.dsh_restart)
+                        val holdHint = stringResource(CoreR.string.dsh_restart_hold_to_stop)
+                        Box(
+                            modifier = Modifier
+                                .clip(ButtonDefaults.shape)
+                                .border(1.dp, content.copy(alpha = 0.5f), ButtonDefaults.shape)
+                                .combinedClickable(
+                                    onClick = onRestartRequested,
+                                    onLongClickLabel = holdHint,
+                                    onLongClick = {
+                                        // 先触觉再开确认框：长按本身没有视觉变化，
+                                        // 没有触觉用户不知道自己"按住成功了"，会以为没反应。
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onStopRequested()
+                                    },
+                                )
+                                .semantics {
+                                    // 长按不是读屏能"点"的动作，必须写进语义，
+                                    // 否则用 TalkBack 的人永远发现不了这个入口。
+                                    customActions = listOf(
+                                        CustomAccessibilityAction(holdHint) {
+                                            onStopRequested()
+                                            true
+                                        },
+                                    )
+                                }
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Outlined.RestartAlt, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(restartLabel)
+                            }
                         }
                     } else {
                         // 未运行时的主按钮分两种：**没装**说「安装」，**装了**说「启动」。

@@ -145,6 +145,7 @@ jobs:
       - name: Static source checks
         run: |
           # 放在最前：它挂了，后面脚本读文件都可能是错的
+          node tools/check-admin-seam.js
           node tools/check-module-boundary.js
           node tools/check-cross-module-symbols.js
           node tools/check-paths.js
@@ -191,9 +192,12 @@ jobs:
           node tools/check-a11y-own.js
           node tools/check-runtime-card.js
           node tools/check-browser-bar.js
+          node tools/check-worker-a.js
           node tools/check-runtime-naming.js
           node tools/check-launcher-icon.js
           node tools/check-workflow.js
+          node tools/check-cdp-bridge.js
+          node tools/check-userscripts-menu.js
           # gh 调用必须有仓库上下文（没有 checkout 的 job 要显式 GH_REPO）。
           # 2026-11-08 的 runtime-auto 就是栽在这里，且连续失败三次都没人发现。
           node tools/check-ci-gh.js

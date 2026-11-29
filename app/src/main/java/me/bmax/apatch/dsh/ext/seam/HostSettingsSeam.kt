@@ -2,6 +2,7 @@ package me.bmax.apatch.dsh.ext.seam
 
 import android.content.Context
 import me.bmax.apatch.dsh.DshEnv
+import me.bmax.apatch.dsh.DshSource
 
 /**
  * 宿主对 [SettingsSeam] 的实现：把 [SettingsKeys] 的键映射到宿主真实的 prefs 键。
@@ -32,7 +33,7 @@ internal class HostSettingsSeam(private val ctx: Context) : SettingsSeam {
         SettingsKeys.AUTOSTART -> KEY_AUTOSTART
         SettingsKeys.THEME_MODE -> KEY_THEME_MODE
         SettingsKeys.DYNAMIC_COLOR -> KEY_DYNAMIC_COLOR
-        SettingsKeys.MIRROR -> KEY_MIRROR
+        SettingsKeys.MIRRORS -> DshEnv.KEY_RACE_MIRRORS
         else -> null
     }
 
@@ -40,6 +41,9 @@ internal class HostSettingsSeam(private val ctx: Context) : SettingsSeam {
         // browserMode 有专用读取函数，走它而不是直读 prefs：
         // 它的判据是「用户开了 || 有扩展要求浏览器模式」，比 prefs 里那个布尔值复杂。
         SettingsKeys.BROWSER_MODE -> DshEnv.browserMode(app)
+        // 镜像勾选走 DshSource：它做了「老设置迁移」和「过滤已下线线路」，
+        // 自己读 prefs 会绕过这两件事，表现为用户升级后勾选被无声重置。
+        SettingsKeys.MIRRORS -> DshSource.enabledMirrors()
         else -> {
             val k = prefKeyOf(key) ?: return null
             // 类型由键决定，所以这里要按类型读。用 all 里查一次，避免 guess 错类型抛
@@ -50,6 +54,12 @@ internal class HostSettingsSeam(private val ctx: Context) : SettingsSeam {
 
     override fun set(key: String, value: Any?) {
         when (key) {
+            SettingsKeys.MIRRORS -> {
+                @Suppress("UNCHECKED_CAST")
+                val ids = (value as? Set<String>)
+                    ?: throw IllegalArgumentException("mirrors 需要 Set<String>，收到 " + typeName(value))
+                DshSource.setEnabledMirrors(ids)
+            }
             SettingsKeys.BROWSER_MODE -> {
                 val on = value as? Boolean
                     ?: throw IllegalArgumentException("browserMode 需要 Boolean，收到 " + typeName(value))
@@ -82,7 +92,9 @@ internal class HostSettingsSeam(private val ctx: Context) : SettingsSeam {
         SettingsKeys.BROWSER_MODE, SettingsKeys.AUTOSTART, SettingsKeys.DYNAMIC_COLOR ->
             SettingsType.BOOLEAN
         SettingsKeys.PORT, SettingsKeys.THEME_MODE -> SettingsType.INT
-        SettingsKeys.RUNTIME_VERSION, SettingsKeys.MIRROR -> SettingsType.STRING
+        SettingsKeys.RUNTIME_VERSION -> SettingsType.STRING
+        // 镜像是集合，不是单个字符串 —— 宿主那边存的是「启用哪些线路」的 JSON 数组。
+        SettingsKeys.MIRRORS -> SettingsType.STRING_SET
         else -> null
     }
 
@@ -93,7 +105,9 @@ internal class HostSettingsSeam(private val ctx: Context) : SettingsSeam {
         // 写在这里而不是抄进契约，是因为它们属于宿主内部实现细节。
         const val KEY_AUTOSTART = "dsh_autostart"
         const val KEY_THEME_MODE = "theme_mode"
-        const val KEY_DYNAMIC_COLOR = "dynamic_color"
-        const val KEY_MIRROR = "dsh_mirror"
+        // 宿主真实键（app/src/main/java/me/bmax/apatch/ui/theme/Theme.kt）。
+        // 我原来写的是 "dynamic_color"，全仓不存在 —— 写进一个没人读的键，
+        // 表现为「扩展里改了取色开关，主题毫无变化，且不报错」。
+        const val KEY_DYNAMIC_COLOR = "use_system_color_theme"
     }
 }

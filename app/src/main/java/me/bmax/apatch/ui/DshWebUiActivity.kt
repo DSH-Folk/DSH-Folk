@@ -7,7 +7,9 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.app.AppOpsManager
 import android.app.PictureInPictureParams
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
@@ -121,6 +123,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import me.bmax.apatch.R
 import me.bmax.apatch.dsh.A11yOwn
+import me.bmax.apatch.dsh.DownloadRecordStore
 import me.bmax.apatch.dsh.DshEnv
 import me.bmax.apatch.dsh.DshRuntime
 import me.bmax.apatch.dsh.ext.ExtensionHookRegistry
@@ -459,6 +462,14 @@ class DshWebUiActivity : AppCompatActivity() {
     private var pendingAudioRequest: PermissionRequest? = null
     private lateinit var micPermission: ActivityResultLauncher<String>
 
+    /**
+     * 下载完成广播接收器（v3.5.0 #13）。
+     *
+     * 必须在 onDestroy 里注销：Activity 被销毁后还挂着的接收器会泄漏，
+     * 且系统会抛 "Receiver not registered" 或反过来在已销毁的 Activity 上回调。
+     */
+    private lateinit var downloadCompleteReceiver: BroadcastReceiver
+
     /** 网页要的这批资源里，**现在**真正授权得了的那些（麦克风 / 摄像头）。 */
     private fun grantableMedia(req: PermissionRequest): Array<String> =
         req.resources.filter { res ->
@@ -543,6 +554,48 @@ class DshWebUiActivity : AppCompatActivity() {
 
         // 首帧就要按主开关决定画不画那个按钮（onResume 还会再读一次，设置改完回来即生效）
         pipMainEnabled.value = DshEnv.webuiPipMain(this)
+
+        // ── 下载完成广播（v3.5.0 #13）──────────────────────────────────
+        //
+        // DownloadManager 是**另一个进程**，它下完不会通知我们。要让下载记录页
+        // 从「进行中」变成「已完成」，只能订阅 ACTION_DOWNLOAD_COMPLETE。
+        //
+        // 用 RECEIVER_NOT_EXPORTED：这是系统广播，但内容只对我们有意义
+        // （回写自己那条记录），不导出可以少一条被第三方触发的面。
+        //
+        // 收到之后**按 id 回查**而不是信任广播里的 extra：EXTRA_DOWNLOAD_ID 只是
+        // 一个 long，真正的状态（成功/失败、文件 URI）必须问 DownloadManager。
+        downloadCompleteReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+                val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+                if (id <= 0L) return
+                runCatching {
+                    val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    val q = DownloadManager.Query().setFilterById(id)
+                    dm.query(q)?.use { c ->
+                        if (!c.moveToFirst()) return@use
+                        val status = c.getInt(c.getColumnIndex(DownloadManager.COLUMN_STATUS))
+                        if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                            // 用 DownloadManager 自己的 content URI，不用 COLUMN_LOCAL_URI：
+                            // 后者是 file:// 路径，Android 7+ 上接收方读不到。
+                            DownloadRecordStore.markDone(
+                                downloadId = id,
+                                localUri = "content://downloads/all_downloads/" + id,
+                            )
+                        } else if (status == DownloadManager.STATUS_FAILED) {
+                            DownloadRecordStore.markFailed(id)
+                        }
+                    }
+                }.onFailure { Log.w(TAG, "回写下载状态失败（记录会停在「进行中」）", it) }
+            }
+        }
+        ContextCompat.registerReceiver(
+            this,
+            downloadCompleteReceiver,
+            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
 
         setContent {
             // allowCustomBackground = false：WebUI 是别人的页面，
@@ -651,14 +704,15 @@ class DshWebUiActivity : AppCompatActivity() {
                 //
                 // 声明在 Box 之外、Column 之前：顶栏和悬浮球都要读它。
                 var browserBarVisible by remember { mutableStateOf(false) }
+                // 溢出菜单展开状态。**提在 Activity 这一层**（v3.5.0 #5）：
+                // 菜单的遮罩要吃掉整屏点击（点网页也算"点外面"），
+                // 而顶栏在 Column 里只有一行高 —— 状态留在地栏内部就画不出整屏遮罩。
+                var browserMenuOpen by remember { mutableStateOf(false) }
+                // 下载记录弹窗。
+                var showDownloads by remember { mutableStateOf(false) }
                 // 页面信息弹窗（点地址栏打开）
                 var showPageInfo by remember { mutableStateOf(false) }
                 // 标签总览弹窗
-    // 当前标签是否停在新标签页主页（尚未导航过）。
-    //
-    // 只在新标签创建时置 true；一旦提交输入或用户自己导航就置 false。
-    // 切标签时不重置 —— 从 A 切到 B 再切回 A，A 如果还停在主页就该继续显示。
-    var showNewTabHome by remember { mutableStateOf(false) }
                 var showTabSwitcher by remember { mutableStateOf(false) }
                 // 当前页标题。存在**标签**里而不是这里：切标签后标题要跟着换，
                 // 用局部状态的话切回来标题就没了（WebView.title 不是可观察的）。
@@ -740,12 +794,10 @@ class DshWebUiActivity : AppCompatActivity() {
                                     //
                                     // 原来传 DshRuntime.webUrl()：点「新建标签」得到的是**和当前页
                                     // 一模一样**的 dsh 界面，用户想"开个空白页输入网址"根本做不到。
+                                    // 主页状态由 newTab() 自己置上（v3.5.0 #6，per-tab）：
+                                    // 达上限时它返回 null、不会创建标签，也就不存在"给当前标签
+                                    // 盖上主页"的问题 —— 那个判断已经收进 store 里了。
                                     val t = tabStore?.newTab("about:blank")
-                                    if (t != null) {
-                                        // 只有真的建出来了才显示主页：达上限时 t 是 null，
-                                        // 那时不该把当前标签也盖上一层主页。
-                                        showNewTabHome = true
-                                    }
                                     if (t == null) {
                                         showToast(
                                             this@DshWebUiActivity,
@@ -758,6 +810,9 @@ class DshWebUiActivity : AppCompatActivity() {
                                 },
                                 onShowTabs = { showTabSwitcher = true },
                                 tabCount = tabStore?.tabs?.size ?: 1,
+                                menuOpen = browserMenuOpen,
+                                onMenuOpenChange = { browserMenuOpen = it },
+                                onShowDownloads = { showDownloads = true },
                             )
                         }
                         // 切标签时用 key 强制 AndroidView 重建。
@@ -805,6 +860,19 @@ class DshWebUiActivity : AppCompatActivity() {
                                 val cached = tabStore?.active?.webView
                                 if (cached != null) {
                                     (cached.parent as? ViewGroup)?.removeView(cached)
+                                    // 恢复已有标签也要挂内边距监听（v3.5.0 #4，修 3.4.0 P3）。
+                                    //
+                                    // 3.4.0 只在新分支里挂，于是「切回一个之前建过的标签」
+                                    // 时页面不会重算顶部内边距 —— 系统已把窗口下推，却没人
+                                    // 告诉页面，表现就是顶部多一段空白，且时有时无
+                                    // （只有新开的标签正常）。
+                                    //
+                                    // 幂等性：同一个 WebView 可能被反复交还（切走再切回），
+                                    // 每次都会 add 一个监听。旧监听留在 View 上不会出错
+                                    // （它只是重算内边距，重复调用结果相同），
+                                    // 但会随切换次数线性增长 —— 所以先摘再挂。
+                                    runCatching { cached.clearOnLayoutChangeListeners() }
+                                    attachInsetLayoutListener(cached)
                                 }
                                 cached
                             } ?: run {
@@ -948,6 +1016,17 @@ class DshWebUiActivity : AppCompatActivity() {
                                         // 按 view 反查标签：后台标签的页面也会走到这里，
                                         // 一律写 active 会把用户正在看的那个标签改错。
                                         val owner = tabStore?.ownerOf(view)
+
+                                        // 这个标签开始导航了 → 它不再停在主页（v3.5.0 #6）。
+                                        //
+                                        // 放在 onPageStarted 而不是各个"用户点了什么"的分支里：
+                                        // 导航有四条路（地址栏提交、点链接、服务端 302、页面内
+                                        // location/meta refresh），逐条清必漏。而 onPageStarted
+                                        // 对**每一条**主文档导航都会触发，是唯一的全覆盖点。
+                                        //
+                                        // 用 owner 而不是 active：后台标签自己跳转时，
+                                        // 清的必须是**它**的主页态。
+                                        owner?.showHome = false
 
                                         // ── 桥的 origin 隔离（安全关键）──
                                         //
@@ -1146,18 +1225,7 @@ class DshWebUiActivity : AppCompatActivity() {
                                 // 一次都不会触发，WebView 的合成层与页面视口都停在旧宽度上，
                                 // 右边于是留出一条没人绘制的区域（右侧黑边），或者旧视口被
                                 // 横向拉伸（横向溢出）。尺寸变化本身必须也走这条同步路径。
-                                addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
-                                    val w = right - left
-                                    val h = bottom - top
-                                    val sizeChanged = w != lastLayoutW || h != lastLayoutH
-                                    if (top != lastLayoutTop || sizeChanged) {
-                                        lastLayoutTop = top
-                                        lastLayoutW = w
-                                        lastLayoutH = h
-                                        syncInsetsFromLayout()
-                                        if (sizeChanged) notifyViewportResize()
-                                    }
-                                }
+                                attachInsetLayoutListener(this)
                                 // 用这个标签自己的初始地址，不是 Activity 那个 url：
                                 // 新建标签时两者相同（都指向 DSH 首页），但恢复已有标签时
                                 // 必须用它当初的地址，否则每个标签都会回到首页。
@@ -1170,13 +1238,55 @@ class DshWebUiActivity : AppCompatActivity() {
                     } // key(activeTabId)
                     } // Column（顶栏 + WebView）到此结束
 
+                    // ── 溢出菜单覆盖层（v3.5.0 #5）────────────────────────────
+                    //
+                    // 画在**整屏 Box** 里而不是顶栏内部：遮罩要吃掉「点菜单外面」的点击，
+                    // 而那次点击很可能落在网页上 —— 遮罩只有一行高的话，点网页关不掉菜单。
+                    //
+                    // 也**不是** Popup：独立窗口会抢/还焦点，HyperOS 与 Android 16 在
+                    // 焦点切换时重算 decorView 的 fitsSystemWindows，收起后顶部多一段空白。
+                    // 同窗口布局零焦点变化，ROM 没有理由重算。
+                    if (DshEnv.browserMode(this@DshWebUiActivity)) {
+                        BrowserOverflowMenu(
+                            expanded = browserMenuOpen,
+                            canGoBack = webView?.canGoBack() == true,
+                            canGoForward = webView?.canGoForward() == true,
+                            onDismiss = { browserMenuOpen = false },
+                            onBack = { webView?.goBack() },
+                            onForward = { webView?.goForward() },
+                            onReload = { webView?.reload() },
+                            onShowPageInfo = { showPageInfo = true },
+                            onShowDownloads = { showDownloads = true },
+                            onExitBrowserMode = {
+                                DshEnv.setBrowserMode(this@DshWebUiActivity, false)
+                                browserBarVisible = false
+                                webView?.loadUrl(DshRuntime.webUrl())
+                            },
+                        )
+                    }
+
+                    // 下载记录：菜单里「下载」打开它。
+                    //
+                    // 放在整屏 Box 里而不是顶栏的可见性里：顶栏收起时用户仍可能在下载，
+                    // 塞进顶栏会让它随顶栏一起消失。
+                    if (showDownloads) {
+                        BrowserDownloadsDialog(onDismiss = { showDownloads = false })
+                    }
+
                     // 新标签页主页：盖在 WebView 之上。
                     //
                     // 为什么用覆盖层而不是换掉 WebView：多标签下每个标签都有自己的 WebView
                     // 实例（见上面 key(activeTabId) 的说明），把某个标签的 WebView 从组合里
                     // 摘掉会让它丢状态。主页只是一个"这个标签还没导航过"的视觉态，
                     // WebView 本身照常留着（about:blank），用户一提交就 loadUrl 过去。
-                    if (showNewTabHome) {
+                    //
+                    // ## 判据必须是**当前标签**的 showHome（v3.5.0 #6）
+                    //
+                    // 原来读的是 Activity 级的 showNewTabHome 单值。那个值在「新建标签 B」
+                    // 时置 true，而切回标签 A 时**没人清它** —— 于是 A 上叠出一层空白主页：
+                    // 地址栏显示 A 的地址、标题是 A 的标题，页面却被盖住了。
+                    val activeTabForHome = tabStore?.active
+                    if (activeTabForHome?.showHome == true) {
                         DshNewTabHome(
                             onSubmit = { input ->
                                 val target = DshNewTabResolver.resolve(input)
@@ -1185,8 +1295,9 @@ class DshWebUiActivity : AppCompatActivity() {
                                     is DshNewTabResolver.Target.Search -> target.query
                                 }
                                 if (url.isNotEmpty()) {
-                                    showNewTabHome = false
-                                    tabStore?.active?.webView?.loadUrl(url)
+                                    // 只清**这个标签**的主页态，不碰别的标签。
+                                    activeTabForHome.showHome = false
+                                    activeTabForHome.webView?.loadUrl(url)
                                 }
                             },
                             modifier = Modifier.fillMaxSize(),
@@ -1677,6 +1788,42 @@ class DshWebUiActivity : AppCompatActivity() {
      * 先把新尺寸量出来写进去重字段，再走同一条 [notifyViewportResize] 路径：
      * 这样 layout 回调稍后到达时不会重复触发（值已经相等），两条路径也不会各做一套。
      */
+    /**
+     * 窗口获得焦点时重申 edge-to-edge 并重算内边距（v3.5.0 #4）。
+     *
+     * ## 为什么焦点事件也要管这个
+     *
+     * 小窗拉大、分屏切换、从别的应用切回来 —— 这些时刻 ROM 都会重算一次 decorView 的
+     * `fitsSystemWindows`。而本页的 edge-to-edge 是**显式声明**的（onCreate 里
+     * `setDecorFitsSystemWindows(window, false)`），ROM 那一次重算可能把它改回"普通窗口"
+     * —— 于是整个内容被往下推一个状态栏高度，顶部多出一段空白。
+     *
+     * 光重申 `setDecorFitsSystemWindows` 不够：那个调用只是设一个 flag，
+     * **已经分发的 insets 不会自动重算**。所以必须配 `requestApplyInsets()`，
+     * 而 requestApplyInsets 触发布局之后，还要有人把**新的屏幕坐标**告诉页面 ——
+     * 那条链就是 [syncInsetsFromLayout]。
+     *
+     * 三步缺一不可：设 flag → 重算 insets → 重新量坐标并下发。
+     * 只做前两步的话，页面还按旧坐标避让，看起来"改了但没生效"。
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 只在**获得**焦点时做：失焦时窗口可能正要被销毁，多做一次布局没有收益。
+        if (hasFocus) restoreEdgeToEdge()
+    }
+
+    /**
+     * 多窗口模式变化（进/出分屏、自由窗口、画中画之外的窗口形态切换）时同样重申。
+     *
+     * 这是 #4 的**主因**：小窗拉大属于自由窗口尺寸变化，ROM 在这个时刻重算
+     * fitsSystemWindows 的概率最高。`restoreEdgeToEdge` 内部已经把
+     * 「设 flag → requestApplyInsets → syncInsetsFromLayout」串好了，这里直接复用。
+     */
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        restoreEdgeToEdge()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         // 让 WebView 按新的窗口尺寸重新测量一次。必须在 super 之后：
@@ -1685,8 +1832,40 @@ class DshWebUiActivity : AppCompatActivity() {
             .onFailure { Log.w(TAG, "配置变化后 requestLayout 失败", it) }
         // 尺寸变化 → 页面视口变化 → 必须通知前端重排（否则页面还是旧宽度）。
         notifyViewportResize()
-        // 内边距也要重算：转屏后状态栏/挖孔/导航栏在哪个边都不一样了。
-        syncInsetsFromLayout()
+        // edge-to-edge 重申（v3.5.0 #4）：转屏/折叠/自由窗口改尺寸时 ROM 会重算
+        // fitsSystemWindows，把它改回"普通窗口"就会整片内容下推。
+        // restoreEdgeToEdge 内部已经把「设 flag → requestApplyInsets → syncInsetsFromLayout」
+        // 串好了，所以它同时替代下面那句单独的 syncInsetsFromLayout。
+        restoreEdgeToEdge()
+    }
+
+    /**
+     * 给一个 WebView 挂「布局变化 → 重算内边距」的监听。
+     *
+     * ## 为什么必须抽成函数（v3.5.0 #4，修 3.4.0 的 P3 已知限制）
+     *
+     * 原来这段是**内联在新建分支**里的（`WebView(ctx).apply { ... }`），于是
+     * 「恢复已有标签」那条路（factory 里 `cached` 非空的分支）**一个监听都没挂**。
+     *
+     * 后果很具体：小窗拉大后切回一个**之前建过**的标签，它的页面不会重算顶部内边距
+     * —— 系统已经把窗口下推了，而没人把新坐标告诉页面，于是顶部多一段空白。
+     * 只有「新开的标签」才正常，这也是为什么这个 bug 看起来时有时无。
+     *
+     * 抽出来之后两条分支挂的是**同一个**函数，不会再漏。
+     */
+    private fun attachInsetLayoutListener(wv: WebView) {
+        wv.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val w = right - left
+            val h = bottom - top
+            val sizeChanged = w != lastLayoutW || h != lastLayoutH
+            if (top != lastLayoutTop || sizeChanged) {
+                lastLayoutTop = top
+                lastLayoutW = w
+                lastLayoutH = h
+                syncInsetsFromLayout()
+                if (sizeChanged) notifyViewportResize()
+            }
+        }
     }
 
     /**
@@ -1937,7 +2116,20 @@ class DshWebUiActivity : AppCompatActivity() {
             if (!userAgent.isNullOrEmpty()) req.addRequestHeader("User-Agent", userAgent)
             CookieManager.getInstance().getCookie(downloadUrl)?.takeIf { it.isNotEmpty() }
                 ?.let { req.addRequestHeader("Cookie", it) }
-            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+            val id = (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+            // 记一条「进行中」（v3.5.0 #13）。
+            //
+            // 必须在 enqueue **成功之后**记：失败的不该进列表，否则用户会看到一条
+            // 永远停在「进行中」的记录 —— 那比没有记录更让人困惑。
+            //
+            // 按 downloadId 而不是文件名记：同一链接连点两次会得到两个不同的 id，
+            // 用文件名做主键会把第一条的状态改错。
+            DownloadRecordStore.addRunning(
+                downloadId = id,
+                fileName = name,
+                url = downloadUrl,
+                mime = mimeType ?: "",
+            )
             true
         }.getOrElse {
             Log.e(TAG, "enqueue download failed", it)
@@ -2233,6 +2425,23 @@ class DshWebUiActivity : AppCompatActivity() {
                 Log.e(TAG, "blob save failed", it)
                 null
             }
+            // 与 http(s) 下载写**同一个**数据源（v3.5.0 #13）。
+            //
+            // 这条路的文件不在 DownloadManager 里（blob 不进网络栈，是我们自己写盘的），
+            // 所以只能在这里记。不记的话下载记录页会漏掉所有 blob 下载 ——
+            // 而 dsh 自己的会话日志导出走的正是 anchor.download + blob。
+            if (ok != null) {
+                DownloadRecordStore.addLocalDone(
+                    fileName = safe,
+                    // blob 没有真实 MIME 可拿（JS 侧只递了文件名），记一个通用类型；
+                    // 打开时系统按扩展名再判一次。
+                    mime = "application/octet-stream",
+                    // 应用自己写的文件用 file:// 交给系统打开即可 ——
+                    // 它在本应用私有/外部目录里，接收方拿不到 content 授权也没关系，
+                    // 真正需要授权的是 DownloadManager 那条 content:// 路径。
+                    localUri = android.net.Uri.fromFile(File(ok)).toString(),
+                )
+            }
             runOnUiThread {
                 showToast(
                     this@DshWebUiActivity,
@@ -2407,6 +2616,10 @@ class DshWebUiActivity : AppCompatActivity() {
             (getSystemService(PowerManager::class.java)?.isInteractive ?: true)
 
     override fun onDestroy() {
+        // 注销下载完成广播（v3.5.0 #13）：不注销会在 Activity 销毁后继续回调，
+        // 轻则泄漏，重则在已销毁的 Activity 上跑 getSystemService。
+        runCatching { unregisterReceiver(downloadCompleteReceiver) }
+            .onFailure { Log.w(TAG, "注销下载广播失败", it) }
         // 必须逐个销毁：只把引用置空不会释放渲染进程，标签开得多时会连着 Activity 一起泄漏。
         runCatching { tabStore?.releaseAll() }
         tabStore = null

@@ -89,6 +89,11 @@
     <string name="dsh_restart_confirm_go">重启 DSH</string>
     <string name="dsh_stop">停止</string>
     <string name="dsh_restart">重启</string>
+    <!-- 3.5.0：「停止」从独立按钮改为长按重启，下面三条是它带的文案 -->
+    <string name="dsh_stop_confirm_title">停止 DSH？</string>
+    <string name="dsh_stop_confirm_body">容器里正在跑的任务会全部终止，未保存的内容会丢失。停止后需要重新启动才能继续使用。</string>
+    <!-- 长按提示：既是无障碍动作名，也是长按的无障碍标签 -->
+    <string name="dsh_restart_hold_to_stop">长按停止 DSH</string>
     <string name="dsh_install_and_start">下载并启动</string>
     <string name="dsh_working">处理中…</string>
     <string name="dsh_no_browser">没有可用的浏览器</string>
@@ -221,6 +226,9 @@
     <string name="dsh_ack_dshm">DSHM —— 运行时在线分发与镜像竞速（GPL-3.0）</string>
     <string name="dsh_ack_folkpatch">FolkPatch —— 本应用的 Compose 界面与主题系统（GPL-3.0，LyraVoid / matsuzaka-yuki）</string>
     <string name="dsh_ack_termux">Termux terminal-view / terminal-emulator —— PTY 与终端模拟（Apache-2.0）</string>
+    <!-- 3.5.0：官方扩展的参考项目（极简启动壳的配色/布局、桌宠的动画参数各参照其一） -->
+    <string name="dsh_ack_sillydroid">SillyDroid —— 极简启动壳的配色与布局参照（jialmaster）</string>
+    <string name="dsh_ack_pet">dsh-pet-luotianyi —— 桌宠的 8 组动画参数参照（MIT，bai111111）</string>
 
     <string name="dsh_run_mode_summary">用哪个容器引擎运行 Linux rootfs</string>
     <string name="dsh_run_mode_current">当前：%1$s</string>
@@ -2338,7 +2346,8 @@
     <string name="dsh_browser_reload">刷新</string>
     <string name="dsh_browser_exit_mode">退出浏览器模式</string>
     <string name="dsh_browser_downloads">下载</string>
-    <string name="dsh_browser_downloads_empty">还没有下载完成的文件</string>
+    <string name="dsh_browser_downloads_empty">还没有下载记录。在网页里点下载后会出现在这里</string>
+    <string name="dsh_browser_download_running">下载中</string>
     <string name="dsh_browser_downloads_close">关闭</string>
     <string name="dsh_browser_downloads_open_failed">打不开这个文件（系统里可能没有能处理它的应用）</string>
     <string name="dsh_mode_chroot_denied_open">去配置权限通道</string>
@@ -2355,6 +2364,12 @@
     <string name="dsh_ext_restart_title">需要重启</string>
     <string name="dsh_ext_restart_body">「%1$s」的变更要重启应用后才生效。现在重启吗？</string>
     <string name="dsh_ext_restart_now">立即重启</string>
+    <!-- 3.5.0 #1：检查更新从「扩展商店页」挪到扩展页顶栏 -->
+    <string name="dsh_ext_check_updates">检查更新</string>
+    <string name="dsh_ext_all_up_to_date">所有扩展都已是最新版本</string>
+    <string name="dsh_ext_update_to">更新到 v%1$s</string>
+    <string name="dsh_ext_updating">正在更新…</string>
+    <string name="dsh_ext_update_no_entry">市场目录里找不到这个扩展，可能已下架。请重新检查更新。</string>
     <string name="dsh_ext_restart_later">稍后</string>
     <string name="dsh_ext_pending_restart">待重启</string>
     <string name="dsh_ext_restart_confirm_body">重启会中断当前操作，未保存的内容可能丢失。继续吗？</string>

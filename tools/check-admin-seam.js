@@ -43,6 +43,28 @@ function stripComments(s) {
   return s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 }
 
+/** 把宿主源码（core-kernel + app，排除 HostSettingsSeam 自身）拼起来，用于查字面量。 */
+function grepHostSources() {
+  const roots = [
+    path.join(ROOT, "core-kernel/src/main/java"),
+    path.join(ROOT, "app/src/main/java"),
+  ];
+  const out = [];
+  const walk = (dir) => {
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name.endsWith(".kt") && e.name !== "HostSettingsSeam.kt") {
+        try { out.push(fs.readFileSync(p, "utf8")); } catch { /* 读不到就跳过 */ }
+      }
+    }
+  };
+  roots.forEach(walk);
+  return out.join("\n");
+}
+
 function read(p) {
   if (!fs.existsSync(p)) return null;
   return stripComments(fs.readFileSync(p, "utf8"));
@@ -138,6 +160,38 @@ console.log("-- Seam 接入 --");
   if (hostProvider) {
     ok(/override\s+val\s+admin\s*:\s*AdminSeam\?\s*=\s*HostAdminSeam\s*\(/.test(hostProvider),
       "HostSeamProvider 把 admin 接到 HostAdminSeam");
+
+  // 所有 SeamProvider 实现都必须补 admin —— 接口新增抽象属性时最容易漏的就是兜底实现。
+  // 漏了会编译失败，但本机无 JDK，只能等 CI。
+  const impls = [
+    ["HostSeamProvider.kt", hostProvider],
+    ["SeamRegistry.UnavailableProvider", registry],
+  ];
+  for (const [name, src] of impls) {
+    ok(
+      !!src && /override\s+val\s+admin\s*:/.test(src),
+      name + " 补了 admin（接口新增抽象属性时兜底实现最易漏）",
+    );
+  }
+
+  // admin() 的实现不能引用不存在的辅助函数。
+  // 这条是真踩到的：我写了 providerOrNull() 但忘了定义它，kt-lint 查不出（它只看词法），
+  // 只有编译才会报 unresolved reference —— 而本机没有编译器。
+  if (registry) {
+    const refs = [...registry.matchAll(/\b([a-z][A-Za-z0-9_]*)\s*\(\s*\)/g)].map((m) => m[1]);
+    const defined = new Set([
+      ...[...registry.matchAll(/fun\s+([a-zA-Z][\w]*)\s*\(/g)].map((m) => m[1]),
+      "toString", "hashCode", "equals", "requireProvider",
+    ]);
+    const suspicious = [...new Set(refs)].filter(
+      (f) => !defined.has(f) && /^provider/.test(f),
+    );
+    ok(
+      suspicious.length === 0,
+      "admin() 没有引用未定义的 provider 辅助函数" +
+        (suspicious.length ? "；可疑：" + suspicious.join(", ") : ""),
+    );
+  }
   }
 }
 
@@ -179,6 +233,26 @@ console.log("-- SettingsSeam 键映射 --");
 
     // typeOf 必须覆盖所有键（否则扩展做表单校验时会拿到 null）。
     ok(/override\s+fun\s+typeOf\s*\(/.test(impl), "实现了 typeOf");
+
+  // 设置键的**存储位置**必须与宿主真实读取处一致。
+  //
+  // 这是真踩到的：我把 MIRROR 映射到自造的 `dsh_mirror` 键，而宿主 DshSource 读的是
+  // `DshEnv.KEY_RACE_MIRRORS`（JSON 数组）。两边键不同 → 扩展里改了下载源，宿主那边
+  // 毫无反应，且不报任何错。这类「写进没人读的键」是最难查的一类 bug。
+  if (impl) {
+    // 不允许出现自造的、宿主 DshEnv 里没有的 prefs 键常量。
+    const selfMade = [...impl.matchAll(/const\s+val\s+KEY_[A-Z_]+\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
+    // 判据是「这个字符串字面量在宿主代码里出现过」，不是「在 DshEnv 里定义过」——
+    // 主题相关的键（theme_mode / dynamic_color）定义在 :app 的 ThemeStore 里，
+    // 不在 DshEnv。只看 DshEnv 会假红。
+    const hostSrc = grepHostSources();
+    const unknown = selfMade.filter((k) => !hostSrc.includes('"' + k + '"'));
+    ok(
+      unknown.length === 0,
+      "没有自造的 prefs 键（宿主 DshEnv 里查得到）" +
+        (unknown.length ? "；未登记：" + unknown.join(", ") : ""),
+    );
+  }
   }
 }
 

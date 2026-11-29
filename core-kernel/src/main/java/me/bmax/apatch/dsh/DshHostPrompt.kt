@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import androidx.core.content.edit
 import me.bmax.apatch.dsh.ext.ExtensionHookRegistry
+import me.bmax.apatch.dsh.ext.ExtensionRegistry
 import me.bmax.apatch.util.PermissionUtils
 import org.json.JSONArray
 import org.json.JSONObject
@@ -85,8 +86,14 @@ object DshHostPrompt {
      *
      * 20 这一次是「SAF 桥（dsh-saf）」：新增一段讲挂不上的提供器（Termux…）怎么经 SAF 代办、
      * 新增 CAP_USAGE 的 saf 段与 CAP_CAVEAT 的 saf 注意事项。
+     *
+     * 22 这一次是「补上两个此前完全没被宣传的能力」：`dsh-browser`（应用内 WebView 的 CDP
+     * 控制）与 `dsh-workflow`（工作流自动化）。它们之前**一个字都没写进提示词**，于是 agent
+     * 不知道它们存在 —— 看不见的能力等于不存在，它会去手搓（curl 抓页面、用 bash 拼流程）。
+     * 两段都由 host-facts 里的布尔事实控制：命令不在容器里 / 总开关关着时不渲染，
+     * 免得 agent 去执行一个不存在的命令然后以为设备坏了。
      */
-    private const val PLUGIN_REV = 21
+    private const val PLUGIN_REV = 22
 
     /**
      * 第二个插件：容器里的工作流工具（workflow_create / run / status / cancel）。
@@ -367,6 +374,18 @@ object DshHostPrompt {
                 // 这是**状态**不是能力，所以与 a11yService 并列放在事实里（改档位 → 下一轮
                 // 组装就是新的：插件按 mtime 判失效，见类注释）。
                 .put("a11yHideOwn", hf.a11yOwnMode)
+                // ── 两个「命令在不在」的事实 ──
+                //
+                // 为什么必须是**事实**而不是无条件写进提示词：
+                // `dsh-browser` 由扩展提供，`dsh-workflow` 由宿主提供但受总开关控制。
+                // 若提示词无条件宣传一个容器里并不存在的命令，agent 会去执行它、拿到
+                // "command not found"，然后得出「这台设备坏了」的结论 —— 而真实原因只是
+                // 「用户没装/没开那个东西」。这正是「说了不该说的能力」的典型代价。
+                //
+                // 反过来，不给这两个事实也不行：agent 看不见的能力等于不存在，
+                // 它会去手搓（curl 抓页面、反复 bash 拼流程），比直接用命令差得多。
+                .put("browserBridge", hasBrowserBridge(ctx))
+                .put("workflowCli", hasWorkflowCli(ctx))
                 // 扩展贡献的提示词片段。见 [collectExtensionPrompts] 的说明 ——
                 // 为什么走这条通道而不是改写插件源码。
                 .put("extensionPrompts", collectExtensionPrompts())
@@ -376,6 +395,42 @@ object DshHostPrompt {
             f.writeText(json, StandardCharsets.UTF_8)
         }.onFailure { android.util.Log.w(TAG, "写 host-facts 失败: ${it.message}") }
     }
+
+    /**
+     * `dsh-browser` 现在能不能用。
+     *
+     * ## 判据为什么是「扩展已启用」而不是「容器里有这个文件」
+     *
+     * 命令由 `dsh-browser-bridge` 扩展经 `host.container.installCommand` 落盘，扩展被停用
+     * 时宿主会按归属标记把它收回。所以「扩展启用」与「命令存在」本该同步 —— 但存在**中间态**：
+     * 刚启用、`onContainerReady` 还没跑（运行时未就绪），此时命令还不在。
+     *
+     * 这里仍以扩展声明为准，理由是**后果不对称**：
+     *  - 判「有」但其实还没装好 → agent 执行失败一次，看到 `command not found`，会改用手搓；
+     *  - 判「没有」但其实已装好 → agent 永远不知道有这个能力，用户装了扩展却觉得没用。
+     *
+     * 后者是「功能静默失效」，前者只是一次可恢复的失败。所以宁可先告诉它。
+     */
+    private fun hasBrowserBridge(ctx: Context): Boolean = runCatching {
+        ExtensionRegistry.listInstalled(ctx)
+            .asSequence()
+            .filter { it.enabled }
+            .any { "host:webview-debug" in it.manifest.declaredCaps }
+    }.getOrDefault(false)
+
+    /**
+     * `dsh-workflow` 现在能不能用。
+     *
+     * 命令本身由宿主无条件装进容器（见 `ensureFsBridgeCli`），所以判据是**总开关**：
+     * 关着时 `WorkflowBridge` 对每个端点回 403，宣传它只会让 agent 一路撞墙。
+     *
+     * 读 prefs 而不是调 `WorkflowBridge.enabled`：那个类在 `:ext-workflow`，
+     * `:core-kernel` 编译期看不见（模块边界）。键名常量 [DshEnv.KEY_WORKFLOW_ENABLED]
+     * 就在本模块，两边读的是同一个键，不会漂移。
+     */
+    private fun hasWorkflowCli(ctx: Context): Boolean = runCatching {
+        prefs(ctx).getBoolean(DshEnv.KEY_WORKFLOW_ENABLED, false)
+    }.getOrDefault(false)
 
     /**
      * 收集扩展要追加到系统提示词里的片段。

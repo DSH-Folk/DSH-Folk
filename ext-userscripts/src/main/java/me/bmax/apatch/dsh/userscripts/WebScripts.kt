@@ -284,7 +284,88 @@ object WebScripts {
             )
         }
         out.addAll(Userscripts.injections(ctx, url))
+        // 大脚本降级：超过 [MAX_INLINE_BYTES] 的段不交给 addDocumentStartJavaScript。
+        //
+        // ## 为什么在这里过滤，而不是在 Userscripts.injections 里
+        //
+        // 那个函数（`Userscripts.kt`）同时被「外部站点」那条路径直接调用
+        // （见 DshWebUiActivity.installScripts 的 browserMode 分支），两处都要生效；
+        // 而本函数是回环页面那条路的统一出口。放在这里只覆盖一半 —— 所以真正的过滤
+        // 必须由调用方对**最终列表**做，见 [splitTooLarge]。
         return out
+    }
+
+    /**
+     * 把注入列表拆成「可以内嵌的」与「太大、必须降级的」。
+     *
+     * 调用方（`DshWebUiActivity.installScripts`）用它决定注册哪些、并为哪些给出提示。
+     * 做成纯函数而不是在这里直接打日志：日志与 UI 提示需要的是**同一个判断**，
+     * 分两处各判一次迟早不一致。
+     *
+     * @return first = 可注入的段，second = 被降级的段（含字节数，供提示使用）
+     */
+    fun splitTooLarge(scripts: List<String>): Pair<List<String>, List<Pair<String, Long>>> {
+        val ok = ArrayList<String>(scripts.size)
+        val tooBig = ArrayList<Pair<String, Long>>()
+        for (s in scripts) {
+            val bytes = s.toByteArray(Charsets.UTF_8).size.toLong()
+            if (bytes > MAX_INLINE_BYTES) tooBig.add(s to bytes) else ok.add(s)
+        }
+        return ok to tooBig
+    }
+
+    // ────────────────────────── 大脚本降级 ──────────────────────────
+
+    /**
+     * 单段注入体的字节上限。超过就不内嵌注入。
+     *
+     * ## 2MB 是怎么来的
+     *
+     * `addDocumentStartJavaScript` 把脚本文本经 Binder 交给 WebView 进程，Binder 事务有
+     * 约 1MB 的硬上限。留一倍余量取 2MB：**我们不做精确推算**，因为那条上限受事务里
+     * 其它字段、内核版本、厂商实现影响，按「踩线」来设计只会在某些机型上随机失败。
+     *
+     * 超过就**不注册**，而不是注册了让它失败 —— 原因见 [needsFileLoad]。
+     */
+    const val MAX_INLINE_BYTES = 2 * 1024 * 1024
+
+    /**
+     * 这一段是否大到不能内嵌注入。
+     *
+     * ## 为什么是「检测」而不是「想办法注进去」
+     *
+     * 完整的绕过方案（页面从本地文件读 6MB 再 eval）要解决一个没有好答案的问题：
+     * 页面怎么拿到那 6MB。`fetch("file://…")` 在 WebView 里被禁；原生桥传字符串仍然走
+     * Binder，一样撞上限。可行的做法（分块传 + 页面拼）本身就是一个新子系统。
+     *
+     * 在没验证过那条路径之前，**「明确告诉用户这个脚本太大、当前无法生效」远好于
+     * 「注册了但静默不执行」**。后者是这套系统里最贵的错误：用户看到脚本「已启用」，
+     * 页面上却什么都没发生，无从判断是自己配错了还是功能坏了。
+     *
+     * ## 为什么不能靠切段绕过
+     *
+     * [Userscripts.blob] 把脚本包进独立 IIFE。切成三段就变成三个作用域，第二段看不见
+     * 第一段的 `const`，直接 `ReferenceError`。要跨段共享就得把包装改成共享作用域 ——
+     * 那是在改脚本的执行语义，比「明确降级」风险大得多。
+     *
+     * ## 为什么按 UTF-8 字节而不是字符数
+     *
+     * Binder 限制的是字节。中文字符 3 字节，按 `length` 判会把 2M 字符（约 6MB）的脚本
+     * 当成「2MB 以内」放过去 —— 那正是最容易撞上限的一类脚本（翻译类脚本的词典数据）。
+     */
+    fun needsFileLoad(code: String): Boolean =
+        code.toByteArray(Charsets.UTF_8).size > MAX_INLINE_BYTES
+
+    /**
+     * 给用户看的降级说明（脚本详情页与日志共用一段文字，避免两处措辞漂移）。
+     *
+     * @param bytes 实际字节数
+     */
+    fun tooLargeMessage(bytes: Long): String {
+        val mb = bytes.toDouble() / (1024.0 * 1024.0)
+        val limitMb = MAX_INLINE_BYTES / (1024 * 1024)
+        return "该脚本 " + String.format("%.1f", mb) + "MB，超过内嵌注入上限 " + limitMb +
+            "MB，当前版本无法生效。脚本本身没有问题，是注入通道装不下它。"
     }
 
     private const val TAG = "WebScripts"
