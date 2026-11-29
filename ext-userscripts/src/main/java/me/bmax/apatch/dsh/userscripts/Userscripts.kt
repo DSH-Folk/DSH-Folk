@@ -528,6 +528,12 @@ object Userscripts {
         // 但它是脚本"在页面上画自己的 UI"的正当途径：属性通过 API 传，
         // 比脚本直接操作 document 的意图更明确。
         "GM_addElement",
+        // 注册菜单项。菜单**属于页面**（回调是页面里的函数对象），宿主只负责显示与
+        // 转发触发 —— 详见 WebScriptsMenu 的 KDoc。
+        //
+        // 实现由 WebScriptsMenu.code 生成，不在这份模板里：它带注册表与上报逻辑，
+        // 塞进来会让这个模板更难读，也没法单独测。
+        "GM_registerMenuCommand",
         // unsafeWindow 是**特权**（TM 里要显式 @grant 才有）：它给的是页面上下文。
         // 我们这边脚本本来就跑在 page context，所以它的值恒等于 window —— 但"给不给"
         // 仍按 grant 判，否则 @grant none 的脚本会拿到一个它明确拒绝的东西。
@@ -922,6 +928,7 @@ ${if (has("GM_addElement")) """
     return el;
   }
 """ else ""}
+${WebScriptsMenu.code(has("GM_registerMenuCommand"), id)}
   // GM_info 是**元数据**，不受 @grant 门控（与 Tampermonkey 一致：@grant none 的脚本
   // 照样能读自己的名字/版本）。形状对齐 TM：script / scriptHandler / version 三处常用。
   var GM_info = {
