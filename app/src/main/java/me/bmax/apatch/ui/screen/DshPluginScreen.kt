@@ -554,7 +554,9 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
                             enabled = !checking,
                             onClick = {
                                 checking = true
-                                onClearCheckError()
+                                // 这里在 DshPluginScreen 作用域内，checkError 是本层持有的状态
+                                // （不是 ExtensionsPane 的参数），所以直接赋值。
+                                checkError = null
                                 scope.launch {
                                     //
                                     // 用 checkUpdates 而不是 fetchIndex：一次请求同时拿到
