@@ -179,7 +179,7 @@ internal class HostAdminSeam(private val ctx: Context) : AdminSeam {
                     "插件 " + name + " 没有可用的安装规格（installSpec 为空），无法安装",
                 )
             }
-            DshPluginRepo.install(spec, version).trim()
+            DshPluginRepo.install(spec, version.orEmpty()).trim()
         }
 
     override suspend fun uninstallPlugin(name: String): Boolean = withContext(Dispatchers.IO) {
