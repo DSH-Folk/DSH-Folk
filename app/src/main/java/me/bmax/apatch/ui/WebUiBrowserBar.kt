@@ -12,6 +12,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -72,6 +73,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -527,7 +529,7 @@ internal fun BrowserOverflowMenu(
  * 以为点了没反应。
  */
 @Composable
-private fun BrowserDownloadsDialog(onDismiss: () -> Unit) {
+internal fun BrowserDownloadsDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
     // 文案在**组合期**取（stringResource），不在点击时 context.getString。
     //

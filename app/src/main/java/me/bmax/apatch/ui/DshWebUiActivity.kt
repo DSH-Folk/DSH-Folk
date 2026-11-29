@@ -871,7 +871,8 @@ class DshWebUiActivity : AppCompatActivity() {
                                     // 每次都会 add 一个监听。旧监听留在 View 上不会出错
                                     // （它只是重算内边距，重复调用结果相同），
                                     // 但会随切换次数线性增长 —— 所以先摘再挂。
-                                    runCatching { cached.clearOnLayoutChangeListeners() }
+                                    // 摘挂在 attachInsetLayoutListener 内部做（它保存了引用），
+                                    // 这里直接调即可 —— 重复调用不会叠加。
                                     attachInsetLayoutListener(cached)
                                 }
                                 cached
@@ -1854,7 +1855,15 @@ class DshWebUiActivity : AppCompatActivity() {
      * 抽出来之后两条分支挂的是**同一个**函数，不会再漏。
      */
     private fun attachInsetLayoutListener(wv: WebView) {
-        wv.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+        // 同一个 WebView 会被反复交还（切走再切回），每次都会 add 一个监听。
+        // 旧监听留在 View 上不会出错（只是重算内边距），但会随切换次数线性增长 ——
+        // 所以先把上一次挂的那个摘掉，再挂新的。
+        //
+        // 为什么自己存引用而不是调 View.clearOnLayoutChangeListeners()：
+        // 那是 API 29+ 才有的方法，而本应用 minSdk 26；直接调会在老设备上
+        // NoSuchMethodError。自己存一份是唯一跨版本可靠的做法。
+        insetLayoutListener?.let { wv.removeOnLayoutChangeListener(it) }
+        val l = View.OnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
             val w = right - left
             val h = bottom - top
             val sizeChanged = w != lastLayoutW || h != lastLayoutH
@@ -1866,7 +1875,12 @@ class DshWebUiActivity : AppCompatActivity() {
                 if (sizeChanged) notifyViewportResize()
             }
         }
+        insetLayoutListener = l
+        wv.addOnLayoutChangeListener(l)
     }
+
+    /** 当前挂在 WebView 上的布局监听。见 [attachInsetLayoutListener] 的幂等说明。 */
+    private var insetLayoutListener: View.OnLayoutChangeListener? = null
 
     /**
      * 按 WebView 的**屏幕坐标**重算顶部内边距并下发给页面。

@@ -311,6 +311,72 @@ ok(!/bookmark/i.test(BAR),
 // 所以下面的判据全部落在**条件表达式**上，而不是符号是否存在。
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * 剥掉 Kotlin 注释，但识别字符串与字符字面量。
+ *
+ * 朴素正则 /\*[\s\S]*?\*\/ 不认字符串，于是源码里的 "/*"
+ * （本文件确实有 —— JS 注入脚本里的一段正则）会被当成块注释开头，
+ * 吞掉后面直到下一个 *\/ 的所有代码。
+ *
+ * 后果不是漏检而是假红：源码明明有，门禁说没有。
+ */
+function stripKotlinComments(src) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const next = src[i + 1];
+    if (c === "/" && next === "/") {
+      const nl = src.indexOf("\n", i);
+      i = nl < 0 ? n : nl;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (src[i] === "/" && src[i + 1] === "*") { depth++; i += 2; continue; }
+        if (src[i] === "*" && src[i + 1] === "/") { depth--; i += 2; continue; }
+        i++;
+      }
+      continue;
+    }
+    if (c === String.fromCharCode(34) && src.startsWith(String.fromCharCode(34,34,34), i)) {
+      const q3 = String.fromCharCode(34,34,34);
+      const e = src.indexOf(q3, i + 3);
+      const stop = e < 0 ? n : e + 3;
+      out += src.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (c === String.fromCharCode(34)) {
+      let j = i + 1;
+      while (j < n) {
+        if (src[j] === "\\") { j += 2; continue; }
+        if (src[j] === String.fromCharCode(34)) { j++; break; }
+        j++;
+      }
+      out += src.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === String.fromCharCode(39)) {
+      let j = i + 1;
+      while (j < n) {
+        if (src[j] === "\\") { j += 2; continue; }
+        if (src[j] === String.fromCharCode(39)) { j++; break; }
+        j++;
+      }
+      out += src.slice(i, j);
+      i = j;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
 console.log("\n── #6/H5 小窗尺寸变化与视口重排 ──");
 {
   const MAIN = read("app/src/main/java/me/bmax/apatch/ui/DshWebUiActivity.kt");
@@ -320,7 +386,16 @@ console.log("\n── #6/H5 小窗尺寸变化与视口重排 ──");
   // 结束锚点不能用 loadUrl( —— v3.5.0 #4 把这段监听抽成了 attachInsetLayoutListener()
   // 函数（原来它内联在新建 WebView 的分支里，恢复标签那条路一个监听都没挂），
   // 于是 loadUrl 已经跑到函数**前面**去了，用它当结束锚点会切出空串。
-  const regAt = MAIN.indexOf("addOnLayoutChangeListener {");
+  // 两种合法形态都要认：
+  //  1. `wv.addOnLayoutChangeListener { ... }`（内联 lambda）
+  //  2. `val l = View.OnLayoutChangeListener { ... }; wv.addOnLayoutChangeListener(l)`
+  //     —— v3.5.0 改成这种是为了**保存引用**，好在重复挂之前摘掉旧的
+  //     （View.clearOnLayoutChangeListeners() 是 API 29+，minSdk 26 用不了）。
+  //
+  // 只认第 1 种会假红：源码明明有回调，门禁说没有。
+  const inlineAt = MAIN.indexOf("addOnLayoutChangeListener {");
+  const ctorAt = MAIN.indexOf("View.OnLayoutChangeListener {");
+  const regAt = inlineAt >= 0 ? inlineAt : ctorAt;
   const cbTail = MAIN.indexOf("if (sizeChanged) notifyViewportResize()", regAt);
   const regEnd = cbTail > regAt ? MAIN.indexOf("}", cbTail) : -1;
   const layoutCb = regAt >= 0 && regEnd > regAt ? MAIN.slice(regAt, regEnd + 1) : "";
@@ -333,9 +408,15 @@ console.log("\n── #6/H5 小窗尺寸变化与视口重排 ──");
   // 系统已把窗口下推，却没人告诉页面，表现是顶部多一段空白，且时有时无。
   ok(/attachInsetLayoutListener\(/.test(MAIN),
     "监听抽成 attachInsetLayoutListener() 函数（内联在新建分支里就一定会漏掉恢复分支）");
-  const attachCalls = (MAIN.match(/attachInsetLayoutListener\(/g) || []).length;
-  ok(attachCalls >= 2,
-    "attachInsetLayoutListener 调用 >= 2 处（实到 " + attachCalls + "）：新建与恢复两条分支都要挂");
+  // 必须剥注释再数：我在恢复分支上方的注释里也写了 `attachInsetLayoutListener`，
+  // 直接数原文会让「删掉真实调用」的变异漏网（注释那处仍匹配）。
+  // 这是本项目反复踩的坑 —— 查出现次数前先剥注释。
+  const mainCode = stripKotlinComments(MAIN);
+  const attachCalls = (mainCode.match(/attachInsetLayoutListener\(/g) || []).length;
+  // 1 处定义 + 2 处调用 = 3。定义在 private fun 里，正则也匹配得到，所以阈值是 3。
+  ok(attachCalls >= 3,
+    "attachInsetLayoutListener 定义 1 处 + 调用 >= 2 处（实到 " + attachCalls +
+      "）：新建与恢复两条分支都要挂");
 
   // 1. 去重条件必须同时看 top 与尺寸。
   //

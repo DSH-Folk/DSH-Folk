@@ -213,6 +213,14 @@ fun DshPluginScreen(navigator: DestinationsNavigator) {
     // 右上角电源按钮的二次确认。
     var confirmRestartApp by remember { mutableStateOf(false) }
     var extensionRefresh by remember { mutableStateOf(0) }
+    // 扩展检查更新的状态（3.5.0 #1：从「扩展商店页」挪到扩展页顶栏）。
+    //
+    // 三个分开而不是合成一个 sealed state：界面对它们的用法完全不同 ——
+    // checking 控制按钮禁用与转圈、updates 决定哪些卡片显示更新按钮、
+    // checkError 决定顶部横幅。合成一个会让每次读取都要解构。
+    var checking by remember { mutableStateOf(false) }
+    var checkError by remember { mutableStateOf<String?>(null) }
+    var updates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     // 「隐藏内置」与脚本页那一页共用同一个 pref（两处看的是同一件事）。
     var hideBuiltins by remember { mutableStateOf(DshEnv.userscriptsHideBuiltins(context)) }
     // 脚本那组的安装请求：这一页的顶栏链接图标与右下角 FAB 只发请求，选择器与弹窗仍在
