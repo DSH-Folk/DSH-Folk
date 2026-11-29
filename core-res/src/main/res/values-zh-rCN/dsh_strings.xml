@@ -2348,6 +2348,10 @@
     <string name="dsh_userscripts_builtin_blank_guard">白屏自愈</string>
     <string name="dsh_userscripts_builtin_blank_guard_summary">页面整片空白超过几秒时自动刷新一次。dsh 前端在插件树重建期间会让会话服务短暂不可用，界面被卸载后只有刷新才能恢复。</string>
     <string name="dsh_phase_preparing">准备中…</string>
+    <string name="dsh_substep_env_check">校验运行环境…</string>
+    <string name="dsh_substep_mount">挂载容器…</string>
+    <string name="dsh_substep_port">等待服务端口…</string>
+    <string name="dsh_substep_token">等待 WebUI token…</string>
     <string name="dsh_ext_restart_title">需要重启</string>
     <string name="dsh_ext_restart_body">「%1$s」的变更要重启应用后才生效。现在重启吗？</string>
     <string name="dsh_ext_restart_now">立即重启</string>

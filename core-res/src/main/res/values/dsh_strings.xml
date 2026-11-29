@@ -2374,6 +2374,10 @@ Downloads and replaces container system files while preserving sessions, plugins
     <string name="dsh_userscripts_builtin_blank_guard">Blank-screen recovery</string>
     <string name="dsh_userscripts_builtin_blank_guard_summary">Reloads once when the page stays blank for several seconds. While the dsh frontend rebuilds its plugin tree the session service is briefly unavailable and the UI unmounts; only a reload recovers it.</string>
     <string name="dsh_phase_preparing">Preparing…</string>
+    <string name="dsh_substep_env_check">Checking environment…</string>
+    <string name="dsh_substep_mount">Mounting container…</string>
+    <string name="dsh_substep_port">Waiting for service port…</string>
+    <string name="dsh_substep_token">Waiting for WebUI token…</string>
     <string name="dsh_ext_restart_title">Restart needed</string>
     <string name="dsh_ext_restart_body">The change to \"%1$s\" takes effect after a restart. Restart now?</string>
     <string name="dsh_ext_restart_now">Restart now</string>

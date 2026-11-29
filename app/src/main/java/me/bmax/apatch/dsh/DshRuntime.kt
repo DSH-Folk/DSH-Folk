@@ -668,6 +668,7 @@ object DshRuntime : DshRuntimeHost {
                 setupResolvConf()
                 seedPlugins()
                 ensureFsBridgeCli()
+                setSubStep(CoreR.string.dsh_substep_port)
                 if (checkPortConflict()) return@withLock
                 startAndAwait()
             }
@@ -1289,6 +1290,19 @@ object DshRuntime : DshRuntimeHost {
      *
      * @return true 表示已置冲突标记、应当中止本轮启动
      */
+    /**
+     * 只改「当前子事务」文案，不动 phase / progress / port 等其它字段。
+     *
+     * 为什么单独一个函数：PREPARING 期间要连续写四条文案，每处都写
+     * `_state.update { it.copy(message = ...) }` 的话，复制整个 DshState 容易漏字段
+     * （比如把 progress 归零、把 webToken 清掉）。集中一处就不会漏。
+     *
+     * 传 resId 而不是字符串：文案要走 i18n，且这个类里其它地方都是 `str(CoreR.string.*)`。
+     */
+    private fun setSubStep(resId: Int) {
+        _state.update { it.copy(message = str(resId)) }
+    }
+
     internal fun checkPortConflict(): Boolean {
         if (serverProcess?.isAlive == true) return false
         if (!isPortInUse(port())) return false
@@ -1424,6 +1438,18 @@ object DshRuntime : DshRuntimeHost {
             it.copy(phase = DshPhase.PREPARING, progress = 0f, message = str(CoreR.string.dsh_phase_preparing))
         }
 
+        // ── 子事务文案（#10）──
+        //
+        // 首页卡片原来在 PREPARING 期间只能显示一句「准备中…」，而这一阶段实际要
+        // 1–5 秒、且内部有四个可区分的步骤。用户看不到进展，只会觉得卡住。
+        //
+        // 这里每一步都如实写当前在做的事。**必须如实** —— 按时间轮换文案会撒谎，
+        // 用户据此判断「卡在哪」时会得出错误结论。
+        //
+        // 用 setSubStep 而不是直接 _state.update：它保留 phase/progress 不动，
+        // 只改 message。否则每写一次都要把整个 DshState 复制一遍，容易漏字段。
+        setSubStep(CoreR.string.dsh_substep_env_check)
+
         DshEnv.dshHome(appContext).mkdirs()
         DshEnv.tmpDir(appContext).mkdirs()
         DshEnv.serverLog(appContext).parentFile?.mkdirs()
@@ -1438,6 +1464,7 @@ object DshRuntime : DshRuntimeHost {
         // 留着会让新的启动在第一次心跳就被判死。
         portBindFailed = false
 
+        setSubStep(CoreR.string.dsh_substep_mount)
         if (lanEnabled()) patchLanHost()
         // 存储补丁直接打 v3（rename 发布）。这里曾经先调 restoreAttachmentStore() 把
         // 补丁还原成上游原始实现、再打 v3 —— 那是 beta.220 的 A/B 对照实验（判断
@@ -2216,6 +2243,7 @@ object DshRuntime : DshRuntimeHost {
                 // 等 token 失败 = 本次启动失败（不再退回无 token 的裸地址，见 awaitWebToken）。
                 // 必须在这里 return：下面那句会把 phase 写成 RUNNING，于是界面显示「运行中」
                 // 而 webUrl 没有 token —— 那正是要消灭的那种「看着成功、点开撞认证墙」。
+                setSubStep(CoreR.string.dsh_substep_token)
                 if (!awaitWebToken()) return
                 _state.update {
                     it.copy(

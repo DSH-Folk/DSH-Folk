@@ -108,7 +108,8 @@ jobs:
       # dex 魔数正确、体量没有把 androidx/Compose 拖进来。装错格式的命令能起来、然后在真机上
       # ClassNotFoundException —— 那一路只有真机才会暴露，所以在打包前先拦一次。
       - name: Verify display server jar
-        run: node tools/check-display-server.js --jar app/build/generated/displayServer/dsh-display-server.jar
+        run: node tools/check-display-server.js
+ node tools/check-admin-seam.js --jar app/build/generated/displayServer/dsh-display-server.jar
 
       # 拆包后每个 buildType 出两个 APK（arm64-v8a / x86_64）。原来这里 `head -1`
       # 只收一个，会静默丢掉另一个架构；现在逐 ABI 收并断言恰好两个 —— 少于两个
