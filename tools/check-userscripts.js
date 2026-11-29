@@ -602,7 +602,16 @@ function harness({
     readyState,
     documentElement: { appendChild: (el) => styles.push(el) },
     head: { appendChild: (el) => styles.push(el) },
-    createElement: (tag) => ({ tagName: tag, textContent: "" }),
+    //
+    // createElement 造出来的假元素要支持 setAttribute —— GM_addElement 用它设属性。
+    // 记录 attrs 是为了让测试能断言"属性真的设上了"，而不只是"元素被创建了"。
+    //
+    createElement: (tag) => ({
+      tagName: tag,
+      textContent: "",
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+    }),
     addEventListener: (ev, fn) => {
       listeners[ev] = fn;
     },
@@ -1277,6 +1286,89 @@ console.log("\n── GM_setClipboard / GM_openInTab ──");
     "openTab 只接受 http/https（挡住 javascript:/file:/content:）");
   ok(/store\.select\(prevActive\)/.test(tabBody),
     "active=false 时把活动标签切回去（否则后台打开变成抢焦点）");
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// GM_addElement（v3.4 第 5 步）
+// ══════════════════════════════════════════════════════════════════════════
+console.log("\n── GM_addElement ──");
+
+{
+  // ① 两参数形式：GM_addElement(tag, attrs) —— 挂到 head
+  const h = harness({
+    code: "window.__el = GM_addElement(\"div\", { id: \"x\", class: \"c\" });",
+  });
+  run(h.js, h.ctx);
+  ok(h.ctx.__el && h.ctx.__el.tagName === "div", "两参数形式：创建了 div");
+  eq(h.ctx.__el.attrs.id, "x", "属性 id 设上了");
+  eq(h.ctx.__el.attrs.class, "c", "属性 class 设上了（走 setAttribute，不是 el.class）");
+  eq(h.styles.length, 1, "元素被追加到 head");
+}
+
+{
+  // ② 三参数形式：GM_addElement(parent, tag, attrs)
+  const h = harness({
+    code: [
+      "window.__parent = { appended: [], appendChild: function(el){ this.appended.push(el); } };",
+      "window.__el = GM_addElement(window.__parent, \"span\", { title: \"t\" });",
+    ].join("\n"),
+  });
+  run(h.js, h.ctx);
+  eq(h.ctx.__el.tagName, "span", "三参数形式：创建了 span");
+  eq(h.ctx.__el.attrs.title, "t", "属性设上了");
+  eq(h.ctx.__parent.appended.length, 1, "追加到了指定的父节点（不是 head）");
+  eq(h.styles.length, 0, "没有误挂到 head");
+}
+
+{
+  // ③ 字符串 attrs = 文本内容（style/script 的常见写法）
+  const h = harness({
+    code: "window.__el = GM_addElement(\"style\", \"body{color:red}\")",
+  });
+  run(h.js, h.ctx);
+  eq(h.ctx.__el.textContent, "body{color:red}", "字符串第二参数 -> textContent");
+}
+
+{
+  // ④ 属性值统一转字符串（与 setAttribute 的语义一致）
+  const h = harness({
+    code: "window.__el = GM_addElement(\"input\", { maxlength: 10, disabled: true });",
+  });
+  run(h.js, h.ctx);
+  eq(h.ctx.__el.attrs.maxlength, "10", "数字属性被转成字符串");
+  eq(h.ctx.__el.attrs.disabled, "true", "布尔属性被转成字符串");
+}
+
+{
+  // ⑤ 没有 tag 时不抛，返回 null
+  const h = harness({ code: "window.__el = GM_addElement(null, null);" });
+  run(h.js, h.ctx);
+  eq(h.ctx.__el, null, "缺 tag 时返回 null（不抛）");
+}
+
+{
+  // ⑥ 门控
+  const h = harness({
+    grantNone: true,
+    code: "window.__r = { add: typeof GM_addElement, gmAdd: typeof GM.addElement };",
+  });
+  run(h.js, h.ctx);
+  eq(h.ctx.__r.add, "undefined", "@grant none：GM_addElement 不存在");
+  eq(h.ctx.__r.gmAdd, "undefined", "@grant none：GM.addElement 也不存在");
+}
+
+{
+  // ⑦ 新式转发 + Promise
+  const h = harness({
+    code: "window.__p = GM.addElement(\"b\", { id: \"n\" });",
+  });
+  run(h.js, h.ctx);
+  ok(h.ctx.__p && typeof h.ctx.__p.then === "function", "GM.addElement 返回 Promise");
+  asyncOk(async () => {
+    const el = await h.ctx.__p;
+    ok(el && el.tagName === "b", "GM.addElement 的 Promise 解析出元素");
+    eq(el ? el.attrs.id : null, "n", "属性仍然设上了（转发到同一实现）");
+  });
 }
 
 // ══════════════════════════════════════════════════════════════════════════

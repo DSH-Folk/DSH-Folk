@@ -508,6 +508,10 @@ object Userscripts {
         "GM_setClipboard",
         // 打开新标签/新窗口。我们这里"新标签"是宿主的多标签 WebView。
         "GM_openInTab",
+        // 往页面里插一个元素。纯 DOM 操作，不需要宿主参与 ——
+        // 但它是脚本"在页面上画自己的 UI"的正当途径：属性通过 API 传，
+        // 比脚本直接操作 document 的意图更明确。
+        "GM_addElement",
         // unsafeWindow 是**特权**（TM 里要显式 @grant 才有）：它给的是页面上下文。
         // 我们这边脚本本来就跑在 page context，所以它的值恒等于 window —— 但"给不给"
         // 仍按 grant 判，否则 @grant none 的脚本会拿到一个它明确拒绝的东西。
@@ -862,6 +866,46 @@ ${if (has("GM_openInTab")) """
     };
   }
 """ else ""}
+${if (has("GM_addElement")) """
+  // ── GM_addElement ──────────────────────────────────────────────────────
+  //
+  // 两种签名（TM 都认）：
+  //   GM_addElement(tag, attributes)         -- 创建后追加到 document.head
+  //   GM_addElement(parent, tag, attributes) -- 创建后追加到指定父节点
+  //
+  // 第二个参数可以是对象（属性表）或字符串（对 style/script 来说是文本内容）。
+  //
+  // ## 为什么用 setAttribute 而不是 el[k] = v
+  //
+  // 直接赋属性会让 onclick、href 这类特殊属性走"真实属性"路径，语义与
+  // HTML 解析出来的不一致（比如 onclick 赋值会真的绑定事件处理器，
+  // 而 setAttribute 只是设了个同名属性）。setAttribute 才是"按 HTML 属性的
+  // 字面语义"设置，与 TM 一致，也更可预测。
+  function GM_addElement(a, b, c){
+    var parent, tag, attrs;
+    if (typeof a === "string") {
+      parent = (document.head || document.documentElement);
+      tag = a; attrs = b;
+    } else {
+      parent = a || (document.head || document.documentElement);
+      tag = b; attrs = c;
+    }
+    if (!tag) return null;
+    var el = document.createElement(String(tag));
+    if (typeof attrs === "string") {
+      el.textContent = attrs;
+    } else if (attrs && typeof attrs === "object") {
+      for (var k in attrs) {
+        if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+        try { el.setAttribute(k, String(attrs[k])); } catch (e) { warn(e); }
+      }
+    }
+    try {
+      if (parent && parent.appendChild) parent.appendChild(el);
+    } catch (e) { warn(e); }
+    return el;
+  }
+""" else ""}
   // GM_info 是**元数据**，不受 @grant 门控（与 Tampermonkey 一致：@grant none 的脚本
   // 照样能读自己的名字/版本）。形状对齐 TM：script / scriptHandler / version 三处常用。
   var GM_info = {
@@ -903,6 +947,10 @@ ${if (has("GM_setClipboard")) """
 ${if (has("GM_openInTab")) """
   GM.openInTab = function(url, opts){ return Promise.resolve(GM_openInTab(url, opts)); };
 """ else ""}
+${if (has("GM_addElement")) """
+  // 新式返回 Promise<Element>（TM 的 GM.addElement 如此）。
+  GM.addElement = function(a, b, c){ return Promise.resolve(GM_addElement(a, b, c)); };
+""" else ""}
 ${if (has("GM_xmlhttpRequest")) """
   // Promise 版：TM 的新式 API 返回 Promise<Response>。
   // 内部仍走回调式原语（见上面那段说明），只是把 onload/onerror 收进 Promise。
@@ -933,7 +981,7 @@ ${requireCode}
   function boot(){
     (function(GM, GM_getValue, GM_setValue, GM_deleteValue, GM_addStyle, GM_log,
               GM_notification, GM_xmlhttpRequest, GM_setClipboard, GM_openInTab,
-              GM_info, unsafeWindow){
+              GM_addElement, GM_info, unsafeWindow){
 ${code}
     }).call(window, GM,
       typeof GM_getValue === "function" ? GM_getValue : undefined,
@@ -945,6 +993,7 @@ ${code}
       typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : undefined,
       typeof GM_setClipboard === "function" ? GM_setClipboard : undefined,
       typeof GM_openInTab === "function" ? GM_openInTab : undefined,
+      typeof GM_addElement === "function" ? GM_addElement : undefined,
       GM_info,
       ${if (has("unsafeWindow")) "window" else "undefined"});
   }
