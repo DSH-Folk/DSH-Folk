@@ -233,11 +233,20 @@ object Userscripts {
         // 也是唯一有网络上下文、且用户正在等一个明确结果的时机。
         // 详见 [UserscriptRequire] 的类注释。
         //
-        // 抓失败不阻断安装：一个次要依赖挂掉不该连累主脚本装不上，
-        // 脚本自己通常有能力检测依赖缺失（typeof jQuery === "undefined"）。
+        // 依赖没抓齐就**不装**（早期版本是"跳过继续装"，那是错的 ——
+        // 缺依赖的脚本会在用户不知情时坏掉，用户会以为是脚本本身的问题）。
+        // 详见 [UserscriptRequire.fetchAll] 的失败语义说明。
         if (meta.requires.isNotEmpty()) {
-            runCatching { UserscriptRequire.fetchAll(ctx, meta.requires) }
+            val fetched = runCatching { UserscriptRequire.fetchAll(ctx, meta.requires) }
                 .onFailure { ExtLog.info("[userscript] @require 预抓异常：${it.message}") }
+                .getOrNull()
+            if (fetched == null) {
+                // 把刚写下的文件删掉：留着它会让管理页显示一个装了一半的脚本，
+                // 而它永远不会正常工作。
+                runCatching { File(dir(ctx), "$id.user.js").delete() }
+                ExtLog.info("[userscript] @require 未抓齐，安装已取消：$id")
+                return null
+            }
         }
         // setEnabled 里已经 bump 过一次；这里再 bump 是**故意**的冗余 ——
         // 信号是单调自增的，"变了"这件事重复说两次没有副作用，而漏说一次就是
@@ -494,6 +503,11 @@ object Userscripts {
         // 白名单与重定向校验在**宿主侧**（DshWebUiActivity 的 UserscriptBridge），
         // 不在这里 —— 注入体里的 JS 校验随手就能绕过，必须由 Java 侧把关。
         "GM_xmlhttpRequest",
+        // 写剪贴板。走原生桥 —— 页面里 `navigator.clipboard` 需要用户手势与安全上下文，
+        // 脚本在 document-start 调它会被浏览器拒绝，行为与 TM 不一致。
+        "GM_setClipboard",
+        // 打开新标签/新窗口。我们这里"新标签"是宿主的多标签 WebView。
+        "GM_openInTab",
         // unsafeWindow 是**特权**（TM 里要显式 @grant 才有）：它给的是页面上下文。
         // 我们这边脚本本来就跑在 page context，所以它的值恒等于 window —— 但"给不给"
         // 仍按 grant 判，否则 @grant none 的脚本会拿到一个它明确拒绝的东西。
@@ -793,6 +807,61 @@ ${if (has("GM_xmlhttpRequest")) """
     else { try { if (typeof p.onerror === "function") p.onerror(res); } catch (e) { warn(e); } }
   };
 """ else ""}
+${if (has("GM_setClipboard")) """
+  // ── GM_setClipboard ────────────────────────────────────────────────────
+  //
+  // 为什么不用 navigator.clipboard：它要求安全上下文 + 用户手势，而用户脚本
+  // 常在 document-start 或定时器里调它，浏览器会直接拒绝。TM 的做法是走原生，
+  // 这里也一样。
+  //
+  // 参数对齐 TM：`GM_setClipboard(text, info)`，info 可以是 "text"/"html" 或
+  // `{type: "text", mimetype: "text/plain"}`。我们只支持纯文本与 HTML 两种 ——
+  // 其他类型（图片等）没有对应的 ClipData 构造方式，静默降级成纯文本。
+  function GM_setClipboard(text, info){
+    var type = "text";
+    if (typeof info === "string") type = info;
+    else if (info && typeof info === "object") type = String(info.type || info.mimetype || "text");
+    var isHtml = String(type).toLowerCase().indexOf("html") >= 0;
+    try {
+      if (window.DshFolkClip && window.DshFolkClip.set) {
+        window.DshFolkClip.set(String(text == null ? "" : text), isHtml);
+      } else {
+        // 桥不在（外站页）：退回浏览器 API，能成就成、不成也不抛。
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(String(text == null ? "" : text));
+        }
+      }
+    } catch (e) { warn(e); }
+  }
+""" else ""}
+${if (has("GM_openInTab")) """
+  // ── GM_openInTab ───────────────────────────────────────────────────────
+  //
+  // TM 的语义：打开一个新标签并返回一个可 close 的句柄。
+  //
+  // 我们这里"新标签"是宿主的多标签 WebView（不是系统浏览器）—— 那才是用户在
+  // 这个应用里期待的"打开一个页面"。所以走 DshFolkTabs 桥，由宿主决定。
+  //
+  // 第二个参数：TM 允许 `{active: false}` 表示后台打开。我们支持它（宿主有后台标签）。
+  function GM_openInTab(url, opts){
+    var o = (opts && typeof opts === "object") ? opts : {};
+    var active = (o.active === undefined) ? true : !!o.active;
+    var ok = false;
+    try {
+      if (window.DshFolkTabs && window.DshFolkTabs.open) {
+        ok = window.DshFolkTabs.open(String(url == null ? "" : url), active) === true;
+      }
+    } catch (e) { warn(e); }
+    // 返回句柄：close 只是尽力而为（宿主不保证能定位到那个标签）。
+    return {
+      close: function(){
+        try { if (window.DshFolkTabs && window.DshFolkTabs.closeLast) window.DshFolkTabs.closeLast(); }
+        catch (e) {}
+      },
+      closed: !ok
+    };
+  }
+""" else ""}
   // GM_info 是**元数据**，不受 @grant 门控（与 Tampermonkey 一致：@grant none 的脚本
   // 照样能读自己的名字/版本）。形状对齐 TM：script / scriptHandler / version 三处常用。
   var GM_info = {
@@ -828,6 +897,12 @@ ${if (has("GM_log")) """
 ${if (has("GM_notification")) """
   GM.notification = function(a, b){ GM_notification(a, b); return Promise.resolve(); };
 """ else ""}
+${if (has("GM_setClipboard")) """
+  GM.setClipboard = function(text, info){ GM_setClipboard(text, info); return Promise.resolve(); };
+""" else ""}
+${if (has("GM_openInTab")) """
+  GM.openInTab = function(url, opts){ return Promise.resolve(GM_openInTab(url, opts)); };
+""" else ""}
 ${if (has("GM_xmlhttpRequest")) """
   // Promise 版：TM 的新式 API 返回 Promise<Response>。
   // 内部仍走回调式原语（见上面那段说明），只是把 onload/onerror 收进 Promise。
@@ -857,7 +932,8 @@ ${if (has("GM_xmlhttpRequest")) """
 ${requireCode}
   function boot(){
     (function(GM, GM_getValue, GM_setValue, GM_deleteValue, GM_addStyle, GM_log,
-              GM_notification, GM_xmlhttpRequest, GM_info, unsafeWindow){
+              GM_notification, GM_xmlhttpRequest, GM_setClipboard, GM_openInTab,
+              GM_info, unsafeWindow){
 ${code}
     }).call(window, GM,
       typeof GM_getValue === "function" ? GM_getValue : undefined,
@@ -867,6 +943,8 @@ ${code}
       typeof GM_log === "function" ? GM_log : undefined,
       typeof GM_notification === "function" ? GM_notification : undefined,
       typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : undefined,
+      typeof GM_setClipboard === "function" ? GM_setClipboard : undefined,
+      typeof GM_openInTab === "function" ? GM_openInTab : undefined,
       GM_info,
       ${if (has("unsafeWindow")) "window" else "undefined"});
   }

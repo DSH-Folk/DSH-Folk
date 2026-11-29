@@ -282,7 +282,7 @@ object DshRuntimeInstall {
             pre.shortMb,
         )
         appendLog("! " + detail)
-        _state.update { it.copy(phase = DshPhase.ERROR, message = detail) }
+        DshRuntime.setState { it.copy(phase = DshPhase.ERROR, message = detail) }
         return true
     }
     fun updateRuntime(preserveData: Boolean = true, autoStart: Boolean = true) {

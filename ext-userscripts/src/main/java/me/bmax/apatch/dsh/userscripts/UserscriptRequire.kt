@@ -46,7 +46,30 @@ internal object UserscriptRequire {
     private const val MAX_BYTES = 4 * 1024 * 1024
 
     private const val CONNECT_TIMEOUT_MS = 8_000
-    private const val READ_TIMEOUT_MS = 20_000
+
+    /**
+     * 单个 require 的读超时。
+     *
+     * 原来是 20 秒。降到 8 秒的理由：CDN 正常响应在 1 秒内，8 秒已经很宽松；
+     * 而 20 秒 × 几个库会让安装界面卡到用户以为死机。
+     */
+    private const val READ_TIMEOUT_MS = 8_000
+
+    /**
+     * **整批**抓取的总时间预算（不是每个 8 秒 × N）。
+     *
+     * ## 为什么必须有总预算
+     *
+     * 单条超时只能约束"一条慢"，管不住"很多条都慢"：5 个库各慢 8 秒就是 40 秒，
+     * 用户盯着安装界面什么都不发生。总预算把最坏情况钉死在一个可接受的数字上。
+     *
+     * ## 为什么超预算要**明确失败**，而不是"继续装但缺依赖"
+     *
+     * 缺依赖的脚本会在用户不知情时坏掉（`$ is not defined`），而用户会以为是
+     * 脚本本身有问题 —— 那是最难查的一类报障。"装不上"是清晰的，
+     * "装上了但坏了"不是。
+     */
+    private const val TOTAL_BUDGET_MS = 25_000L
 
     /**
      * 需要镜像的域名前缀 → 是否套镜像。
@@ -75,27 +98,53 @@ internal object UserscriptRequire {
      * 抓取并缓存一个脚本的全部 `@require`。
      *
      * 返回「URL → 本地文件」的映射，顺序与 [requires] 一致（调用方据此拼接）。
-     * 抓不到的条目**跳过并记日志**，不让整个安装失败 —— 一个次要依赖挂掉，
-     * 不该连累主脚本装不上（脚本自己通常有能力检测依赖缺失）。
      *
-     * `onProgress` 用于界面显示"正在下载依赖 (1/3)"，可为 null。
+     * ## 失败语义：整批失败，不是"跳过这一条"
+     *
+     * 早期版本是"抓不到就跳过、继续装"。**那是错的**：缺依赖的脚本会在用户不知情时
+     * 坏掉（`$ is not defined`），而用户会以为是脚本本身的问题 —— 最难查的一类报障。
+     *
+     * 现在：任何一条抓不到，或总时间超预算，就返回 null，由 [Userscripts.install]
+     * 拒绝安装并告诉用户原因。**"装不上"是清晰的，"装上了但坏了"不是。**
+     *
+     * 已经抓到的条目仍留在缓存里（按内容哈希命名，下次装同一个库直接命中），
+     * 所以重试不会白费已下载的部分。
+     *
+     * @return 全部成功时返回映射；任一失败或超预算返回 **null**。
+     * @param onProgress 界面显示"正在下载依赖 (1/3)"，可为 null。
      */
     fun fetchAll(
         ctx: Context,
         requires: List<String>,
         onProgress: ((done: Int, total: Int, url: String) -> Unit)? = null,
-    ): Map<String, File> {
+    ): Map<String, File>? {
         if (requires.isEmpty()) return emptyMap()
+        // 总预算从**进入函数**算起，不是每条的累计 —— 那才能把"很多条都慢"也管住。
+        val deadline = System.currentTimeMillis() + TOTAL_BUDGET_MS
         val out = LinkedHashMap<String, File>()
-        requires.forEachIndexed { i, raw ->
-            onProgress?.invoke(i, requires.size, raw)
-            val url = resolveRelative(raw, requires) ?: run {
-                ExtLog.info("[userscript] @require 地址无法解析：$raw")
-                return@forEachIndexed
+        for ((i, raw) in requires.withIndex()) {
+            if (System.currentTimeMillis() >= deadline) {
+                ExtLog.info(
+                    "[userscript] @require 总预算 " + (TOTAL_BUDGET_MS / 1000) + " 秒已用尽，" +
+                        "放弃安装（已抓 " + out.size + "/" + requires.size + "）",
+                )
+                return null
             }
-            val file = fetchOne(ctx, url)
-            if (file != null) out[raw] = file
-            else ExtLog.info("[userscript] @require 抓取失败，已跳过：$url")
+            onProgress?.invoke(i, requires.size, raw)
+            val url = resolveRelative(raw, requires)
+            if (url == null) {
+                ExtLog.info("[userscript] @require 地址无法解析：$raw")
+                return null
+            }
+            // 把剩余预算传给单条抓取：一条不能吃掉全部时间。
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtMost(READ_TIMEOUT_MS.toLong())
+            if (remaining <= 0) return null
+            val file = fetchOne(ctx, url, remaining.toInt())
+            if (file == null) {
+                ExtLog.info("[userscript] @require 抓取失败，放弃安装：$url")
+                return null
+            }
+            out[raw] = file
         }
         onProgress?.invoke(requires.size, requires.size, "")
         return out
@@ -160,7 +209,7 @@ internal object UserscriptRequire {
      *
      * 候选顺序：直连 → 各镜像（仅 GitHub 系）。第一个成功的就用它。
      */
-    private fun fetchOne(ctx: Context, url: String): File? {
+    private fun fetchOne(ctx: Context, url: String, timeoutMs: Int): File? {
         val candidates = candidatesFor(url)
         for (candidate in candidates) {
             // ── 每个候选都过 URL 守卫 ──
@@ -174,7 +223,7 @@ internal object UserscriptRequire {
             // 通常是 CDN，解析一次要几十毫秒且可能被墙卡住；而 require 的攻击面
             // 比 GM_xmlhttpRequest 窄（它不能把响应读给脚本，只是被拼进代码执行）。
             // 字面量网段照样拦（那是最常见的写法）。
-            val body = httpGet(candidate) ?: continue
+            val body = httpGet(candidate, timeoutMs) ?: continue
             val key = sha256(body)
             val dir = cacheDir(ctx)
             if (!dir.isDirectory && !dir.mkdirs()) return null
@@ -223,7 +272,7 @@ internal object UserscriptRequire {
     }
 
     /** 简单 GET。成功返回正文，失败返回 null（不抛：调用方要的是"能不能拿到"）。 */
-    private fun httpGet(url: String): String? {
+    private fun httpGet(url: String, timeoutMs: Int): String? {
         // 守卫：拒绝内网/回环/file 等（字面量判断，不做 DNS）。
         me.bmax.apatch.dsh.UserscriptUrlGuard.literal(url)?.let { reason ->
             ExtLog.info("[userscript] @require 被拒（$reason）：$url")
@@ -231,8 +280,10 @@ internal object UserscriptRequire {
         }
         val conn = runCatching { URL(url).openConnection() as HttpURLConnection }.getOrNull() ?: return null
         return try {
-            conn.connectTimeout = CONNECT_TIMEOUT_MS
-            conn.readTimeout = READ_TIMEOUT_MS
+            // 连接与读取都用调用方给的剩余预算（不超过单条上限）。
+            // 这样"一条很慢"不会把后面的全部时间吃掉。
+            conn.connectTimeout = timeoutMs.coerceAtMost(CONNECT_TIMEOUT_MS)
+            conn.readTimeout = timeoutMs.coerceAtMost(READ_TIMEOUT_MS)
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("User-Agent", userAgent())
             val code = runCatching { conn.responseCode }.getOrNull() ?: return null

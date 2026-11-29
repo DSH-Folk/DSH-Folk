@@ -346,6 +346,16 @@ class DshWebUiActivity : AppCompatActivity() {
     private var currentPageUrl: String? = null
 
     /**
+     * 脚本通过 `GM_openInTab` 打开的那个标签的 id（供句柄的 `close()` 用）。
+     *
+     * 只记**最后一个**：脚本侧拿到的本来就是个不透明句柄，要精确支持多个并发句柄
+     * 得让宿主维护一张 id 映射表。用户脚本用 close() 的场景很少，这个精度够用；
+     * 而且**只在确实是脚本刚开的那个时才关**，猜错也不会误关用户的标签。
+     */
+    @Volatile
+    private var lastScriptOpenedTab: Long? = null
+
+    /**
      * **当前活动标签**的 WebView。
      *
      * 保留这个名字是为了让原有的 27 处 `webView?.xxx()` 调用一行都不用改 ——
@@ -836,6 +846,8 @@ class DshWebUiActivity : AppCompatActivity() {
                                 // 用户脚本的 GM_notification 落到原生 Toast
                                 addJavascriptInterface(UserscriptBridge(), USERSCRIPT_BRIDGE)
                                 addJavascriptInterface(UserscriptBridge(), FETCH_BRIDGE)
+                                addJavascriptInterface(UserscriptBridge(), CLIP_BRIDGE)
+                                addJavascriptInterface(UserscriptBridge(), TABS_BRIDGE)
                                 // 扩展拦截点：WebView 建好、宿主设置全部就位之后，给扩展一次调整机会。
                                 //
                                 // 为什么放在桥都挂完之后：扩展若想把某个桥换成自己的实现，需要先看到
@@ -2091,6 +2103,97 @@ class DshWebUiActivity : AppCompatActivity() {
         private fun failRequest(reqId: String, reason: String) {
             deliverFetchResult(reqId, UserscriptHttp.Result(false, 0, "", reason))
         }
+
+        /**
+         * `GM_setClipboard` 的入口。
+         *
+         * 与 fetch 桥同样的来源校验：写剪贴板是**用户可见的副作用**，
+         * 不该让外站页上的任意 JS 触发。判据复用 [isLoopback]。
+         *
+         * ## 为什么不用 Compose 的 LocalClipboardManager
+         *
+         * 那是 Compose 作用域里的东西，桥在 Activity 上、由 WebView 线程调用，
+         * 拿不到组合上下文。直接用系统 ClipboardManager 更直接，也少一层间接。
+         */
+        @JavascriptInterface
+        fun setClipboard(text: String?, isHtml: Boolean) {
+            if (!isLoopback(currentPageUrl)) {
+                Log.w(TAG, "GM_setClipboard rejected: caller page is not loopback")
+                return
+            }
+            val body = text.orEmpty()
+            if (body.isEmpty()) return
+            runOnUiThread {
+                runCatching {
+                    val cm = getSystemService(android.content.ClipboardManager::class.java) ?: return@runOnUiThread
+                    val clip = if (isHtml) {
+                        android.content.ClipData.newHtmlText("userscript", body, body)
+                    } else {
+                        android.content.ClipData.newPlainText("userscript", body)
+                    }
+                    cm.setPrimaryClip(clip)
+                }.onFailure { Log.w(TAG, "GM_setClipboard failed", it) }
+            }
+        }
+
+        /**
+         * `GM_openInTab` 的入口。
+         *
+         * 打开的是**宿主自己的多标签**（[tabStore]），不是系统浏览器 ——
+         * 那才是用户在这个应用里期待的行为。
+         *
+         * 返回 true 表示真的开了（脚本据此设置句柄的 closed 状态）。
+         * 达标签上限时返回 false —— 脚本不会因此崩，只是 close() 变成空操作。
+         */
+        @JavascriptInterface
+        fun openTab(url: String?, active: Boolean): Boolean {
+            if (!isLoopback(currentPageUrl)) {
+                Log.w(TAG, "GM_openInTab rejected: caller page is not loopback")
+                return false
+            }
+            val target = url?.trim().orEmpty()
+            if (target.isEmpty()) return false
+            // 只接受 http/https：`javascript:` / `file:` / `content:` 由脚本触发打开
+            // 是明确的越权（脚本不该能借此读本地文件或其他应用的数据）。
+            if (!target.startsWith("http://") && !target.startsWith("https://")) {
+                Log.w(TAG, "GM_openInTab rejected: non-http(s) scheme")
+                return false
+            }
+            val store = tabStore ?: return false
+            //
+            // `newTab` 自己会把新标签设为活动（见 DshWebTabStore.newTab）。
+            // 所以 `active = false` 时要把活动标签切回去 —— 否则"后台打开"
+            // 实际变成了"抢焦点"，与 TM 的语义相反。
+            //
+            val prevActive = store.activeId
+            val t = runCatching { store.newTab(target) }.getOrNull() ?: return false
+            lastScriptOpenedTab = t.id
+            if (!active) {
+                runOnUiThread { runCatching { store.select(prevActive) } }
+            }
+            return true
+        }
+
+        /**
+         * 关闭最后打开的那个标签（`GM_openInTab` 返回句柄的 `close()`）。
+         *
+         * 只关"最后一个"是刻意的简化：要精确定位到脚本打开的那个标签，
+         * 得让宿主维护一张 id 映射表，而脚本侧本来也只拿得到一个不透明句柄。
+         * 用户脚本用 close() 的场景很少（打开→用户看完→自己关），
+         * 这个精度够用；猜错时的后果是关掉了一个不相关的标签，
+         * 所以**只在确实是脚本刚开的那个时才关**（见 [lastScriptOpenedTab]）。
+         */
+        @JavascriptInterface
+        fun closeLast() {
+            if (!isLoopback(currentPageUrl)) return
+            val id = lastScriptOpenedTab ?: return
+            lastScriptOpenedTab = null
+            runOnUiThread {
+                runCatching { tabStore?.close(id) }.onFailure {
+                    Log.w(TAG, "GM_openInTab close failed", it)
+                }
+            }
+        }
     }
 
     private inner class BlobBridge {
@@ -2385,6 +2488,12 @@ class DshWebUiActivity : AppCompatActivity() {
          */
         private const val FETCH_BRIDGE = "DshFolkFetch"
 
+        /** `GM_setClipboard` 的桥名。 */
+        private const val CLIP_BRIDGE = "DshFolkClip"
+
+        /** `GM_openInTab` 的桥名。 */
+        private const val TABS_BRIDGE = "DshFolkTabs"
+
         /**
          * document-start 脚本允许的 origin 规则。
          *
@@ -2464,10 +2573,14 @@ class DshWebUiActivity : AppCompatActivity() {
                 v.addJavascriptInterface(BlobBridge(), BLOB_BRIDGE)
                 v.addJavascriptInterface(UserscriptBridge(), USERSCRIPT_BRIDGE)
                 v.addJavascriptInterface(UserscriptBridge(), FETCH_BRIDGE)
+                v.addJavascriptInterface(UserscriptBridge(), CLIP_BRIDGE)
+                v.addJavascriptInterface(UserscriptBridge(), TABS_BRIDGE)
             } else {
                 v.removeJavascriptInterface(BLOB_BRIDGE)
                 v.removeJavascriptInterface(USERSCRIPT_BRIDGE)
                 v.removeJavascriptInterface(FETCH_BRIDGE)
+                v.removeJavascriptInterface(CLIP_BRIDGE)
+                v.removeJavascriptInterface(TABS_BRIDGE)
             }
             owner.bridgesAttached = loopback
             Log.i(TAG, "bridges " + (if (loopback) "attached" else "removed") + " for origin switch")

@@ -395,6 +395,7 @@ private fun WorkflowPermissionDialog(
  * 用户点节点时视线在画布上，配置从底部上来不会盖住他刚点的那个节点（Dialog 居中，
  * 正好压在画布中央）。这是「边看边对照」的布局，不是「停下来填表」。
  */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkflowNodeReadonlySheet(
     node: WorkflowNode,

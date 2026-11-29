@@ -65,6 +65,51 @@ function eq(actual, expected, label) {
 const asyncChecks = [];
 function asyncOk(fn) { asyncChecks.push(fn); }
 
+//
+// ══════════════════════════════════════════════════════════════════════════
+// 自检：本文件里不许出现「对 Kotlin 逻辑的复刻式实现」
+// ══════════════════════════════════════════════════════════════════════════
+//
+// ## 为什么要有这条自检
+//
+// 这个文件里两次出现同一个错误：
+//   - 第 1 步：grantedCapsSim 另写了一份 @grant 三态判据，不读 Kotlin。
+//     把 Kotlin 的 grantedCaps 改成「永远返回全部」，门禁照样全绿。
+//   - 第 4 步：requiresCode 另写了一份 @require 拼接规则，同样不读 Kotlin。
+//     把 try 包装删掉、顺序反转，门禁照样全绿。
+//
+// 两次都不是「手滑」，是**思维惯性**：写门禁时脑子里想的是「怎么验证这个行为」，
+// 于是顺手写了个模拟实现，而没意识到那个模拟**本身就是被验证对象的副本**。
+// 它一旦和真源码漂移，测的就是自己。
+//
+// ## 判据
+//
+// 凡是出现 Sim/simulate/mock 命名的函数，必须同时存在「从源码抠 + eval」的调用，
+// 否则红。目的不是限制写法，是让下次写门禁的人在**命名时**就被提醒。
+//
+{
+  const self = fs.readFileSync(__filename, "utf8");
+  const simFns = [...self.matchAll(/function\s+(\w*(?:Sim|simulate|mock)\w*)\s*\(/gi)].map((m) => m[1]);
+  // 允许清单：这些是「执行源码」的包装，不是复刻（下面有反向断言证明）。
+  const allowed = new Set(["grantedCapsSim"]);
+  const suspicious = simFns.filter((n) => !allowed.has(n));
+  ok(
+    suspicious.length === 0,
+    "没有新增的复刻式实现函数" +
+      (suspicious.length
+        ? "（发现 " + suspicious.join(", ") + "：请改成从 Kotlin 源码 eval，或加进 allowed 并说明理由）"
+        : ""),
+  );
+  // 反向检查：允许清单里的那个必须真的走 eval 路径，而不是自己算。
+  const simBody = (self.match(/function grantedCapsSim\([\s\S]*?\n\}/) || [])[0] || "";
+  ok(/evalGrantedCaps\(/.test(simBody),
+    "grantedCapsSim 内部走 evalGrantedCaps（执行 Kotlin 源码），不是自己复刻判据");
+  // requiresCode 必须从 requireShape（源码抠出来的）渲染
+  const reqBody = (self.match(/function requiresCode\([\s\S]*?\n\}/) || [])[0] || "";
+  ok(/requireShape/.test(reqBody),
+    "requiresCode 从 Kotlin 源码抠模板（requireShape），不是自己复刻拼接规则");
+}
+
 const us = read(SRC_US);
 const webui = read(SRC_WEBUI);
 const env = read(SRC_ENV);
@@ -1108,6 +1153,130 @@ console.log("\n── @require：抓取与缓存 ──");
     "Kotlin parse() 真的从 out[\"resource\"] 读 @resource");
   ok(/requires = requires,/.test(us) && /resources = resources,/.test(us),
     "Kotlin parse() 把 requires/resources 写进返回的 Meta（算了但没赋值就是白算）");
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// GM_setClipboard / GM_openInTab（v3.3 第 5 步）
+// ══════════════════════════════════════════════════════════════════════════
+console.log("\n── GM_setClipboard / GM_openInTab ──");
+
+{
+  const h = harness({
+    code: [
+      "GM_setClipboard(\"hello\");",
+      "GM_openInTab(\"https://example.com/a\", { active: false });",
+    ].join("\n"),
+  });
+  h.ctx.__clip = [];
+  h.ctx.__tabs = [];
+  h.ctx.DshFolkClip = { set: (text, isHtml) => h.ctx.__clip.push([text, isHtml]) };
+  h.ctx.DshFolkTabs = {
+    open: (url, active) => { h.ctx.__tabs.push([url, active]); return true; },
+    closeLast: () => {},
+  };
+  run(h.js, h.ctx);
+  eq(h.ctx.__clip, [["hello", false]], "GM_setClipboard 走原生桥（纯文本）");
+  eq(h.ctx.__tabs, [["https://example.com/a", false]], "GM_openInTab 走宿主标签桥，active 透传");
+}
+
+{
+  // HTML 类型：info 支持字符串与对象两种写法（TM 都认）
+  const h = harness({
+    code: [
+      "GM_setClipboard(\"<b>x</b>\", \"html\");",
+      "GM_setClipboard(\"<i>y</i>\", { type: \"html\" });",
+      "GM_setClipboard(\"z\", { mimetype: \"text/html\" });",
+    ].join("\n"),
+  });
+  h.ctx.__clip = [];
+  h.ctx.DshFolkClip = { set: (text, isHtml) => h.ctx.__clip.push([text, isHtml]) };
+  run(h.js, h.ctx);
+  eq(h.ctx.__clip.length, 3, "三次调用都到达桥");
+  ok(h.ctx.__clip.every((c) => c[1] === true), "三种写法都被识别为 HTML（字符串 / type / mimetype）");
+}
+
+{
+  // 桥不在时：setClipboard 退回浏览器 API（不抛），openInTab 返回 closed 句柄
+  const h = harness({
+    code: [
+      "GM_setClipboard(\"x\");",
+      "window.__h = GM_openInTab(\"https://example.com\");",
+    ].join("\n"),
+  });
+  h.ctx.__nav = [];
+  h.ctx.navigator = { clipboard: { writeText: (t) => h.ctx.__nav.push(t) } };
+  run(h.js, h.ctx);
+  eq(h.ctx.__nav, ["x"], "没有原生桥时 GM_setClipboard 退回 navigator.clipboard");
+  eq(h.ctx.__h.closed, true, "没有标签桥时 GM_openInTab 返回 closed 句柄（不抛）");
+  ok(typeof h.ctx.__h.close === "function", "句柄仍有 close 方法（脚本调它不会 TypeError）");
+}
+
+{
+  // 门控：@grant none 时这两个也不存在
+  const h = harness({
+    grantNone: true,
+    code: "window.__r = { clip: typeof GM_setClipboard, tab: typeof GM_openInTab, gmClip: typeof GM.setClipboard };",
+  });
+  run(h.js, h.ctx);
+  eq(h.ctx.__r.clip, "undefined", "@grant none：GM_setClipboard 不存在");
+  eq(h.ctx.__r.tab, "undefined", "@grant none：GM_openInTab 不存在");
+  eq(h.ctx.__r.gmClip, "undefined", "@grant none：GM.setClipboard 也不存在");
+}
+
+{
+  //
+  // 新式 GM.* 转发也必须被测 —— 第一版只测了旧式 GM_setClipboard，
+  // 变异测试里把 `GM.setClipboard = ...` 整行删掉，门禁照样全绿。
+  // 现代脚本多数写 `await GM.setClipboard(...)`，这条转发断了等于能力不存在。
+  //
+  const h = harness({
+    code: [
+      "GM.setClipboard(\"via-new\");",
+      "window.__p = GM.setClipboard(\"x\");",
+      "window.__h = GM.openInTab(\"https://example.com/b\");",
+    ].join("\n"),
+  });
+  h.ctx.__clip = [];
+  h.ctx.__tabs = [];
+  h.ctx.DshFolkClip = { set: (text, isHtml) => h.ctx.__clip.push([text, isHtml]) };
+  h.ctx.DshFolkTabs = {
+    open: (url, active) => { h.ctx.__tabs.push([url, active]); return true; },
+    closeLast: () => {},
+  };
+  run(h.js, h.ctx);
+  eq(h.ctx.__clip, [["via-new", false], ["x", false]], "GM.setClipboard 转发到同一个实现");
+  ok(h.ctx.__p && typeof h.ctx.__p.then === "function", "GM.setClipboard 返回 Promise");
+  eq(h.ctx.__tabs.length, 1, "GM.openInTab 转发到同一个实现");
+}
+
+{
+  // 宿主侧：来源校验 + scheme 限制
+  const actCode = read("app/src/main/java/me/bmax/apatch/ui/DshWebUiActivity.kt")
+    .replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+  const clipAt = actCode.indexOf("fun setClipboard(");
+  const clipBody = clipAt >= 0 ? actCode.slice(clipAt, actCode.indexOf("fun openTab(", clipAt)) : "";
+  ok(clipBody.length > 0, "找得到 setClipboard 的函数体");
+  ok(/isLoopback\(currentPageUrl\)/.test(clipBody), "setClipboard 自己判来源（不只靠摘桥）");
+  const tabAt = actCode.indexOf("fun openTab(");
+  const tabBody = tabAt >= 0 ? actCode.slice(tabAt, actCode.indexOf("fun closeLast(", tabAt)) : "";
+  ok(tabBody.length > 0, "找得到 openTab 的函数体");
+  ok(/isLoopback\(currentPageUrl\)/.test(tabBody), "openTab 自己判来源");
+  //
+  // ⚠️ 这里**不能**用 actCode（剥过注释的版本）：剥注释的正则会把
+  // `startsWith("http://")` 里的 `//` 当成行注释起点，把后半行吃掉。
+  // 于是断言永远匹配不到 —— 而它看起来只是在"验证 scheme 限制"。
+  //
+  // 这正是 check-market.js 上踩过的同一个坑（那里吃掉了 URL 字面量里的 ?q=）。
+  // 所以：**含 `//` 的字符串字面量必须在未剥注释的原文上判**。
+  //
+  const actRaw = read("app/src/main/java/me/bmax/apatch/ui/DshWebUiActivity.kt");
+  const tabAtRaw = actRaw.indexOf("fun openTab(");
+  const tabBodyRaw = tabAtRaw >= 0 ? actRaw.slice(tabAtRaw, actRaw.indexOf("fun closeLast(", tabAtRaw)) : "";
+  ok(tabBodyRaw.length > 0, "找得到 openTab 的原文（未剥注释）");
+  ok(/startsWith\("http:\/\/"\)/.test(tabBodyRaw) && /startsWith\("https:\/\/"\)/.test(tabBodyRaw),
+    "openTab 只接受 http/https（挡住 javascript:/file:/content:）");
+  ok(/store\.select\(prevActive\)/.test(tabBody),
+    "active=false 时把活动标签切回去（否则后台打开变成抢焦点）");
 }
 
 // ══════════════════════════════════════════════════════════════════════════
