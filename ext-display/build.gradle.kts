@@ -68,7 +68,7 @@ dependencies {
     implementation(libs.androidx.savedstate)
     // `androidx.core.graphics.drawable.toBitmap` / `androidx.core.view.*` ——
     // 之前靠 :app 的传递依赖，迁进独立模块后必须显式声明。
-    implementation("androidx.core:core-ktx:1.17.0")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation(libs.androidx.lifecycle.viewmodel)
 
     // 单测：Batch B 起每个模块都要有真正的测试（熔断、迁移幂等、路径穿越、加密往返、
